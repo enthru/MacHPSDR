@@ -900,8 +900,12 @@ void protocol1_eer_iq_samples(int isample,int qsample,int lasample,int rasample)
 // Microphone buffer dump called from audio.c
 void protocol1_process_local_mic(RADIO *r) {
   int i;
+  // The mic can open from inside create_transmitter() (Soapy does), so this
+  // thread can run before r->transmitter is assigned: read it once.
+  TRANSMITTER *tx=r->transmitter;
+  if(tx==NULL) return;
   for(i=0;i<r->local_microphone_buffer_size;i++) {
-    add_mic_sample(r->transmitter,r->local_microphone_buffer[i]);
+    add_mic_sample(tx,r->local_microphone_buffer[i]);
   }
 }
 

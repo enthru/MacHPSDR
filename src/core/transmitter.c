@@ -1568,7 +1568,7 @@ void add_mic_sample(TRANSMITTER *tx,float mic_sample) {
   int mode;
   double mic_sample_double;
  
-  if(tx->rx!=NULL) {
+  if(tx!=NULL && tx->rx!=NULL) {
     mode= transmitter_get_mode(tx);
 
     if(mode==CWL || mode==CWU) {

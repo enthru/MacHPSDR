@@ -1803,8 +1803,12 @@ void protocol2_process_local_mic(RADIO *r) {
   int i;
   short sample;
 
+  // The mic can open from inside create_transmitter() (Soapy does), so this
+  // thread can run before r->transmitter is assigned: read it once.
+  TRANSMITTER *tx=r->transmitter;
+  if(tx==NULL) return;
   for(i=0;i<r->local_microphone_buffer_size;i++) {
-    add_mic_sample(r->transmitter,r->local_microphone_buffer[i]);
+    add_mic_sample(tx,r->local_microphone_buffer[i]);
   }
 }
 
