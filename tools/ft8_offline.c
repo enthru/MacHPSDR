@@ -399,7 +399,9 @@ void set_mox(RADIO *r, gboolean state) {
 }
 
 // One scripted action at a scene time.
-typedef enum { ACT_PREPARE, ACT_ARM_ODD, ACT_REPLACE } ACT_KIND;
+// ACT_REPLACE_EVEN asks to replace an over in the OTHER parity than the odd
+// one keyed: it must be refused, whatever the timing.
+typedef enum { ACT_PREPARE, ACT_ARM_ODD, ACT_REPLACE, ACT_REPLACE_EVEN } ACT_KIND;
 typedef struct {
   double      at;         // seconds from the scene's first sample
   ACT_KIND    kind;
@@ -433,7 +435,8 @@ static void run_tx_case(const char *name, int ft4, double scene_len,
       const TX_ACT *a = &acts[next++];
       if (a->kind == ACT_ARM_ODD) { ft8_tx_arm(FALSE); continue; }
       gboolean got = a->kind == ACT_PREPARE ? ft8_tx_prepare(a->text, 1200.0f)
-                                            : ft8_tx_replace(a->text, 1200.0f);
+                                            : ft8_tx_replace(a->text, 1200.0f,
+                                                             a->kind == ACT_REPLACE_EVEN);
       check(got == a->want, "%5.2f s: %s '%s' %s", scene_t,
             a->kind == ACT_PREPARE ? "prepare" : "replace", a->text,
             got ? "accepted" : "refused");
@@ -499,6 +502,7 @@ static void run_tx_cases(void) {
   static const TX_ACT ft8_acts[] = {
     {   5.0, ACT_PREPARE, "OH3AD TF1A HP94", TRUE  },
     {   5.0, ACT_ARM_ODD, NULL,              TRUE  },
+    {  15.5, ACT_REPLACE_EVEN, "OH3AD TF1A RR73", FALSE }, // wrong parity: refused
     {  15.9, ACT_REPLACE, "OH3AD TF1A R-07", TRUE  },   // late reply: swapped in
     {  28.0, ACT_ARM_ODD, NULL,              TRUE  },   // repeat, keys at 45.0
     {  47.5, ACT_REPLACE, "OH3AD TF1A RR73", FALSE },   // too far in: refused

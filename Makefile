@@ -991,6 +991,17 @@ ft8_offline$(EXE): tools/ft8_offline.c ft8_decoder.o ft8_encoder.o wsjtx_wire.o 
 	  ft8_decoder.o ft8_encoder.o wsjtx_wire.o log.o $(FT8_LIB_OBJS) \
 	  $(shell pkg-config --libs glib-2.0) -lm
 
+# Headless auto-QSO harness: ft8_qso.c (#included) against a scripted band — a
+# mock decoder, a mock transmitter keyed slot by slot, the ADIF log read back
+# from a scratch HOME.  What the engine SENDS in answer to what it hears.
+#   make ft8-qso-offline && ./ft8_qso_offline --selftest
+.PHONY: ft8-qso-offline
+ft8-qso-offline: ft8_qso_offline$(EXE)
+ft8_qso_offline$(EXE): tools/ft8_qso_offline.c src/decode/ft8_qso.c log.o
+	$(CC) $(CFLAGS) $(OPTIONS) $(SRC_INCLUDES) $(GTKINCLUDES) $(BREW_INCLUDES) \
+	  $(FT8_INCLUDES) $(shell pkg-config --cflags glib-2.0) -o $@ tools/ft8_qso_offline.c \
+	  log.o $(shell pkg-config --libs glib-2.0) -lm
+
 # Headless CW harness: the encoder's audio straight back into the decoder, plus
 # the keyer driven on a mock clock through its own test hook.  It is the only
 # thing guarding three properties that cannot be checked by inspection — that the
@@ -1270,7 +1281,7 @@ qo100_offline$(EXE): tools/qo100_offline.c qo100.o log.o
 # non-zero on a failed assertion, so the loop below stops at the first one.
 CHECK_BINS=i18n_offline$(EXE) qo100_offline$(EXE) tci_offline$(EXE) web_offline$(EXE) props_offline$(EXE) agc_offline$(EXE) nr_offline$(EXE) keybind_offline$(EXE) ui_layout_offline$(EXE) dcblock_offline$(EXE) rec_offline$(EXE) reconnect_offline$(EXE)
 ifeq ($(FT8_INCLUDE),FT8)
-CHECK_BINS+=ft8_offline$(EXE)
+CHECK_BINS+=ft8_offline$(EXE) ft8_qso_offline$(EXE)
 endif
 ifeq ($(HFDL_INCLUDE),HFDL)
 CHECK_BINS+=hfdl_offline$(EXE) acars_offline$(EXE)
@@ -1340,9 +1351,9 @@ clean:
 	-$(MAKE) -C sgp4sdp4 clean
 	-$(MAKE) -C $(WDSP_DIR) clean
 	-rm -f $(PROGRAM) i18n_offline$(EXE) hfdl_offline$(EXE) acars_offline$(EXE) apt_offline$(EXE) qo100_offline$(EXE) \
-	       sstv_offline$(EXE) cw_offline$(EXE) wefax_offline$(EXE) tci_offline$(EXE) web_offline$(EXE) props_offline$(EXE) agc_offline$(EXE) nr_offline$(EXE) keybind_offline$(EXE) dcblock_offline$(EXE) rec_offline$(EXE) reconnect_offline$(EXE) ft8_offline$(EXE) metis_emu p2_emu
+	       sstv_offline$(EXE) cw_offline$(EXE) wefax_offline$(EXE) tci_offline$(EXE) web_offline$(EXE) props_offline$(EXE) agc_offline$(EXE) nr_offline$(EXE) keybind_offline$(EXE) dcblock_offline$(EXE) rec_offline$(EXE) reconnect_offline$(EXE) ft8_offline$(EXE) ft8_qso_offline$(EXE) metis_emu p2_emu
 	-rm -rf $(PROGRAM).dSYM i18n_offline.dSYM hfdl_offline.dSYM acars_offline.dSYM apt_offline.dSYM qo100_offline.dSYM \
-	        sstv_offline.dSYM cw_offline.dSYM wefax_offline.dSYM tci_offline.dSYM web_offline.dSYM props_offline.dSYM agc_offline.dSYM nr_offline.dSYM keybind_offline.dSYM dcblock_offline.dSYM rec_offline.dSYM reconnect_offline.dSYM ft8_offline.dSYM metis_emu.dSYM \
+	        sstv_offline.dSYM cw_offline.dSYM wefax_offline.dSYM tci_offline.dSYM web_offline.dSYM props_offline.dSYM agc_offline.dSYM nr_offline.dSYM keybind_offline.dSYM dcblock_offline.dSYM rec_offline.dSYM reconnect_offline.dSYM ft8_offline.dSYM ft8_qso_offline.dSYM metis_emu.dSYM \
 	        p2_emu.dSYM
 	-rm -rf $(APP_NAME).app
 	-rm -rf $(WIN_PKG_DIR)

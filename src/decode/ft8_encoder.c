@@ -340,8 +340,13 @@ gboolean ft8_tx_prepare(const char *text, float offset_hz) {
   return TRUE;
 }
 
-gboolean ft8_tx_replace(const char *text, float offset_hz) {
+gboolean ft8_tx_replace(const char *text, float offset_hz, gboolean tx_even) {
   if (!g_atomic_int_get(&tx_active)) return FALSE;
+  // The over on the air must be in the parity the new message is meant for.
+  // Answering a station re-picks the slot (opposite to the one it was heard
+  // in), and a replace that ignored that put the reply on top of the very
+  // station it was addressed to, for a whole wasted over.
+  if (((last_started_slot % 2) == 0) != tx_even) return FALSE;
   gint64 now = now_ms();
   long slot_ms = TX_SLOT_MS();
   // Only inside the late-start window of the slot this transmission began in;

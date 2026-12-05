@@ -108,7 +108,7 @@ void ft8_pskreporter_report(const FT8_DECODE *decodes, int n, time_t slot_time) 
   if(radio->station_call[0]=='\0' || radio->station_grid[0]=='\0') return;
   RECEIVER *rx=radio->active_receiver;
   if(rx==NULL) return;
-  long long dial=(long long)rx->frequency_a;   // DIGU/USB dial; RF = dial + audio Hz
+  long long dial=receiver_tuned_frequency(rx);  // listened-to dial (ctun/freetune: the cursor); RF = dial + audio Hz
 
   if(domain==0) {
     srand((unsigned)(time(NULL) ^ (uintptr_t)&seq));

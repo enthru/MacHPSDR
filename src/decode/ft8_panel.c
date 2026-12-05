@@ -284,7 +284,7 @@ static gboolean refresh(gpointer data) {
     disp_n = n;
 
     const char *mycall = radio->station_call;
-    long long dial = (radio && radio->active_receiver) ? radio->active_receiver->frequency_a : 0;
+    long long dial = (radio && radio->active_receiver) ? receiver_tuned_frequency(radio->active_receiver) : 0;
     for (int i = first; i < n; i++) {
       gboolean tome = mycall[0] && d[i].call_to[0] &&
                       g_ascii_strcasecmp(d[i].call_to, mycall) == 0;

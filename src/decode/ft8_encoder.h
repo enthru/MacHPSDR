@@ -42,8 +42,9 @@ extern gboolean ft8_tx_prepare(const char *text, float offset_hz);
 // began in this slot no more than the late-start window ago (2 s FT8, 1 s FT4):
 // the old waveform fades out and the new one starts from its first symbol.
 // FALSE (nothing changed) when no transmission is running, it is too far in,
-// or the text cannot be encoded — the caller then sends it next slot.
-extern gboolean ft8_tx_replace(const char *text, float offset_hz);
+// it is in the other slot parity than tx_even, or the text cannot be encoded —
+// the caller then sends it next slot.
+extern gboolean ft8_tx_replace(const char *text, float offset_hz, gboolean tx_even);
 
 // Arm a one-shot transmission on the next matching UTC slot.  tx_even selects
 // the slot parity: TRUE => slots beginning at an even 15-second index

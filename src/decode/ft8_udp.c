@@ -139,7 +139,7 @@ static int build_status(uint8_t *buf, size_t cap) {
   const char *mode = radio->decode_mode == DECODE_FT4 ? "FT4" : "FT8";
   WSJTX_STATUS_INFO s;
   memset(&s, 0, sizeof(s));
-  s.dial_hz = radio->active_receiver ? radio->active_receiver->frequency_a : 0;
+  s.dial_hz = radio->active_receiver ? receiver_tuned_frequency(radio->active_receiver) : 0;
   s.mode = mode;
   s.tx_mode = mode;
   s.dx_call = ft8_qso_dx_call();

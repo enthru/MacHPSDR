@@ -62,6 +62,12 @@ static char   dx_call[16] = "";
 static char   dx_grid[8]  = "";
 static int    sent_report = 0;   // report we send the DX (from received SNR)
 static int    recv_report = 0;   // report the DX sends us
+// Whether each report is KNOWN: 0 dB is an ordinary report, so the value
+// itself cannot double as "not yet" (a measured +00 used to be shown and sent
+// as the -15 placeholder, and a QSO with no report exchanged was logged +00).
+static gboolean sent_ok = FALSE;
+static gboolean recv_ok = FALSE;
+static time_t qso_t0 = 0;        // when this partner was taken on (ADIF TIME_ON)
 static gboolean tx_even = TRUE;
 static gboolean tx_enabled = FALSE; // master TX gate (WSJT-X "Enable Tx")
 static gboolean auto_seq = TRUE;    // auto-advance the sequence on RX ("Auto Seq")
@@ -217,6 +223,9 @@ const char *ft8_qso_country(const char *call) {
 static gboolean is_grid(const char *s) {
   int n = (int)strlen(s);
   if (n != 4 && n != 6) return FALSE;
+  // "RR73" fits the grid pattern (RR = field, 73 = square) and is reserved by
+  // the protocol for the sign-off; read as a grid it was logged as GRIDSQUARE.
+  if (strcmp(s, "RR73") == 0) return FALSE;
   if (s[0] < 'A' || s[0] > 'R' || s[1] < 'A' || s[1] > 'R') return FALSE;
   if (s[2] < '0' || s[2] > '9' || s[3] < '0' || s[3] > '9') return FALSE;
   return TRUE;
@@ -287,6 +296,9 @@ static void msg_73(void)      { set_pending("%s %s 73", dx_call, my_call); }
 
 static void progress(void) { cycles = 0; tx_enabled_since = time(NULL); }
 
+static void set_sent_report(float snr) { sent_report = clamp_report(snr); sent_ok = TRUE; }
+static void set_recv_report(const char *extra) { recv_report = parse_report(extra); recv_ok = TRUE; }
+
 // ---- ADIF logging ----------------------------------------------------------
 static void adif_field(char **p, const char *name, const char *val) {
   *p += sprintf(*p, "<%s:%d>%s ", name, (int)strlen(val), val);
@@ -297,17 +309,22 @@ static void log_qso(void) {
   logged = TRUE;
 
   time_t now = time(NULL);
-  struct tm tmv;
-  gmtime_r(&now, &tmv);
-  char date[9], tm_on[7], rs[8], rr[8], freq[16];
+  time_t t0 = (qso_t0 > 0 && qso_t0 <= now) ? qso_t0 : now;
+  struct tm tmv, tmo;
+  gmtime_r(&t0, &tmv);
+  gmtime_r(&now, &tmo);
+  char date[9], tm_on[7], tm_off[7], rs[8] = "", rr[8] = "", freq[16];
   snprintf(date, sizeof(date), "%04d%02d%02d", tmv.tm_year+1900, tmv.tm_mon+1, tmv.tm_mday);
   snprintf(tm_on, sizeof(tm_on), "%02d%02d%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-  snprintf(rs, sizeof(rs), "%+03d", sent_report);
-  snprintf(rr, sizeof(rr), "%+03d", recv_report);
+  snprintf(tm_off, sizeof(tm_off), "%02d%02d%02d", tmo.tm_hour, tmo.tm_min, tmo.tm_sec);
+  if (sent_ok) snprintf(rs, sizeof(rs), "%+03d", sent_report);
+  if (recv_ok) snprintf(rr, sizeof(rr), "%+03d", recv_report);
   double mhz = 0.0;
   long long dial = 0;
   if (radio && radio->active_receiver) {
-    dial = radio->active_receiver->frequency_a;
+    // Where the receiver LISTENS: under ctun/freetune the dial is the span
+    // centre, up to half a span away from the signal (or on another band).
+    dial = receiver_tuned_frequency(radio->active_receiver);
     mhz = (double)(dial + radio->ft8_tx_offset) / 1.0e6;
   }
   // ADIF is an ASCII interchange format read by other loggers: under a
@@ -322,10 +339,11 @@ static void log_qso(void) {
   adif_field(&p, "CALL", dx_call);
   if (dx_grid[0]) adif_field(&p, "GRIDSQUARE", dx_grid);
   adif_field(&p, "MODE", (radio && radio->ft8_proto) ? "FT4" : "FT8");
-  adif_field(&p, "RST_SENT", rs);
-  adif_field(&p, "RST_RCVD", rr);
+  if (rs[0]) adif_field(&p, "RST_SENT", rs);
+  if (rr[0]) adif_field(&p, "RST_RCVD", rr);
   adif_field(&p, "QSO_DATE", date);
   adif_field(&p, "TIME_ON", tm_on);
+  adif_field(&p, "TIME_OFF", tm_off);
   if (band > 0) adif_field(&p, "BAND", bandstr);
   if (mhz > 0.0) adif_field(&p, "FREQ", freq);
   p += sprintf(p, "<EOR>\n");
@@ -336,7 +354,7 @@ static void log_qso(void) {
   if (f) { fputs(rec, f); fclose(f); }
   // Also push to a network logger (WSJT-X protocol), if enabled.
   WSJTX_QSO_INFO q = {
-    .time_on = now, .time_off = now,
+    .time_on = t0, .time_off = now,
     .dx_call = dx_call, .dx_grid = dx_grid,
     .tx_hz = dial > 0 ? dial + (radio ? radio->ft8_tx_offset : 0) : 0,
     .mode = (radio && radio->ft8_proto) ? "FT4" : "FT8",
@@ -360,17 +378,33 @@ static void go_idle(const char *why) {
   snprintf(status, sizeof(status), "%s", why ? why : "Idle");
 }
 
+// Take on a new partner.  Everything that belongs to ONE QSO starts here, so a
+// repeat of Tx4/Tx5 to the partner just logged cannot log them a second time.
 static void set_dx(const char *call, const char *grid) {
   snprintf(dx_call, sizeof(dx_call), "%s", call);
   snprintf(dx_grid, sizeof(dx_grid), "%s", is_grid(grid) ? grid : "");
+  sent_report = recv_report = 0;
+  sent_ok = recv_ok = FALSE;
+  logged = FALSE;
+  qso_t0 = time(NULL);
 }
 
 // Process one decoded message against the current QSO state.
 static void handle_decode(const FT8_DECODE *d) {
-  if (!auto_seq) return;   // manual operation: the user drives Tx selection
   if (d->call_de[0] == '\0' || my_call[0] == '\0') return;
   gboolean to_me = strcasecmp(d->call_to, my_call) == 0;
   if (!to_me) return;
+
+  // Manual operation: the operator drives Tx selection, but what the partner
+  // sends is still what the log needs (a QSO finished by hand used to be
+  // logged never, or without the report received).
+  if (!auto_seq) {
+    if (!same_dx(d->call_de)) return;
+    if (!dx_grid[0] && is_grid(d->extra))
+      snprintf(dx_grid, sizeof(dx_grid), "%s", d->extra);
+    if (has_roger(d->extra) || is_report(d->extra)) set_recv_report(d->extra);
+    return;
+  }
 
   switch (state) {
     case ST_CALLING_CQ:
@@ -380,21 +414,39 @@ static void handle_decode(const FT8_DECODE *d) {
       // station that has stopped listening.
       if (is_73(d->extra) || is_rr73(d->extra) || has_roger(d->extra)) break;
       set_dx(d->call_de, d->extra);
-      sent_report = clamp_report(d->snr);
-      msg_report();
-      state = ST_CQ_SENT_REPORT;
-      snprintf(status, sizeof(status), "Working %s: sent %+03d", dx_call, sent_report);
+      set_sent_report(d->snr);
+      if (is_report(d->extra)) {
+        // Called straight with a report (the caller skipped Tx1): the answer
+        // is the roger-report, as if we had been the one to call.
+        set_recv_report(d->extra);
+        msg_rreport();
+        state = ST_ANS_SENT_RREPORT;
+        snprintf(status, sizeof(status), "Working %s: R%+03d (rcvd %+03d)",
+                 dx_call, sent_report, recv_report);
+      } else {
+        msg_report();
+        state = ST_CQ_SENT_REPORT;
+        snprintf(status, sizeof(status), "Working %s: sent %+03d", dx_call, sent_report);
+      }
       progress();
       break;
 
     case ST_CQ_SENT_REPORT:
       if (!same_dx(d->call_de)) break;
-      if (has_roger(d->extra) || is_report(d->extra) || is_rr73(d->extra)) {
-        if (has_roger(d->extra) || is_report(d->extra)) recv_report = parse_report(d->extra);
+      if (has_roger(d->extra) || is_report(d->extra)) {
+        set_recv_report(d->extra);
         msg_rr73();
         log_qso();
         state = ST_CQ_SENT_RR73;
         snprintf(status, sizeof(status), "Working %s: RR73 (rcvd %+03d)", dx_call, recv_report);
+        progress();
+      } else if (is_rr73(d->extra) || is_73(d->extra)) {
+        // The partner signed off already (they took our report as the
+        // exchange): a final 73, not an RR73 asking for one more over.
+        msg_73();
+        log_qso();
+        state = ST_ANS_SENT_73;
+        snprintf(status, sizeof(status), "Working %s: 73", dx_call);
         progress();
       }
       break;
@@ -407,15 +459,14 @@ static void handle_decode(const FT8_DECODE *d) {
     case ST_ANS_SENT_GRID:
       if (!same_dx(d->call_de)) break;
       if (is_rr73(d->extra) || is_73(d->extra)) {          // fast finish
-        recv_report = 0;
         msg_73();
         log_qso();
         state = ST_ANS_SENT_73;
         snprintf(status, sizeof(status), "Working %s: 73", dx_call);
         progress();
       } else if (is_report(d->extra) && !has_roger(d->extra)) {
-        recv_report = parse_report(d->extra);
-        sent_report = clamp_report(d->snr);
+        set_recv_report(d->extra);
+        set_sent_report(d->snr);
         msg_rreport();
         state = ST_ANS_SENT_RREPORT;
         snprintf(status, sizeof(status), "Working %s: R%+03d (rcvd %+03d)",
@@ -427,6 +478,7 @@ static void handle_decode(const FT8_DECODE *d) {
     case ST_ANS_SENT_RREPORT:
       if (!same_dx(d->call_de)) break;
       if (is_rr73(d->extra) || is_73(d->extra) || has_roger(d->extra)) {
+        if (has_roger(d->extra)) set_recv_report(d->extra);
         msg_73();
         log_qso();
         state = ST_ANS_SENT_73;
@@ -483,8 +535,19 @@ static gboolean qso_poll(gpointer data) {
   // 2) React to the end of one of our transmissions.
   gboolean act = ft8_tx_active();
   if (prev_active && !act) {
-    cycles++;
-    if (state == ST_ANS_SENT_73) {
+    // Did the over that just ended carry the CURRENT message?  Not when the
+    // reply was decided past the replace window: the previous message went
+    // out instead, and the reply is still to be sent.  The final 73 used to
+    // be dropped exactly then — the state already said "73", so the end of
+    // the stale R-report over was taken as the end of the 73.
+    gboolean sent_pending = have_pending && strcmp(prepared_msg, pending_msg) == 0;
+    if (sent_pending) cycles++;
+    // A sign-off on the air ends the QSO for the log, however it was chosen
+    // (Auto Seq logs on the decision already; by hand this is the only place).
+    if (sent_pending && dx_call[0] &&
+        (state == ST_CQ_SENT_RR73 || state == ST_ANS_SENT_73))
+      log_qso();
+    if (state == ST_ANS_SENT_73 && sent_pending) {
       go_idle("QSO complete");                 // final 73 sent once
     } else if (auto_seq && state != ST_CALLING_CQ && state != ST_FREE &&
                cycles >= WATCHDOG_CYCLES) {
@@ -500,7 +563,7 @@ static gboolean qso_poll(gpointer data) {
   // (ft8_tx_replace refuses otherwise, and it waits for the next slot below).
   if (need_arm && have_pending && tx_enabled && act && state != ST_IDLE &&
       strcmp(pending_msg, prepared_msg) != 0 &&
-      ft8_tx_replace(pending_msg, (float)radio->ft8_tx_offset)) {
+      ft8_tx_replace(pending_msg, (float)radio->ft8_tx_offset, tx_even)) {
     log_info("ft8-qso: late reply, replacing the over with '%s'\n", pending_msg);
     snprintf(prepared_msg, sizeof(prepared_msg), "%s", pending_msg);
     need_arm = FALSE;
@@ -556,12 +619,10 @@ void ft8_qso_start_cq(void) {
   snprintf(my_call, sizeof(my_call), "%s", radio->station_call);
   snprintf(my_grid, sizeof(my_grid), "%s", radio->station_grid);
   dx_call[0] = dx_grid[0] = '\0';
-  sent_report = recv_report = 0;
   tx_even = radio->ft8_tx_even;
-  logged = FALSE;
   prepared_msg[0] = '\0';
   skip_listed_decodes();
-  cycles = 0;
+  progress();                    // an operator action restarts the Tx watchdog
   state = ST_CALLING_CQ;
   tx_enabled = TRUE;
   msg_cq();
@@ -582,15 +643,14 @@ void ft8_qso_answer(const FT8_DECODE *d) {
     snprintf(status, sizeof(status), "Set your grid in Configure -> FT8");
     return;
   }
+  if (strlen(d->utc) != 6) return;   // no slot, no parity to answer in
   set_dx(d->call_de, d->extra);
-  sent_report = recv_report = 0;
   // Transmit in the slot opposite the one we heard the DX in.
   tx_even = !slot_even_from_utc(d->utc);
-  logged = FALSE;
   prepared_msg[0] = '\0';
   last_utc[0] = '\0';
   last_n = 0;
-  cycles = 0;
+  progress();
   state = ST_ANS_SENT_GRID;
   tx_enabled = TRUE;
   msg_grid();
@@ -637,7 +697,7 @@ gboolean ft8_qso_auto(void) { return auto_seq; }
 int ft8_qso_messages(char out[6][32]) {
   const char *mc = (radio && radio->station_call[0]) ? radio->station_call : my_call;
   const char *mg = (radio && radio->station_grid[0]) ? radio->station_grid : my_grid;
-  int sr = sent_report ? sent_report : -15;   // placeholder until measured
+  int sr = sent_ok ? sent_report : -15;      // placeholder until measured
   if (dx_call[0]) {
     snprintf(out[0], 32, "%s %s %s",  dx_call, mc, mg);
     snprintf(out[1], 32, "%s %s %+03d",  dx_call, mc, sr);
@@ -669,11 +729,15 @@ void ft8_qso_select_tx(int idx) {
   snprintf(my_call, sizeof(my_call), "%s", radio->station_call);
   snprintf(my_grid, sizeof(my_grid), "%s", radio->station_grid);
 
+  // From idle the decode list has not been followed: what is listed is the
+  // past, not a reply to what we are about to send.
+  if (state == ST_IDLE && idx >= 1 && idx <= 6) skip_listed_decodes();
+
   if (idx == 6) {                              // CQ: same as Call CQ but keep dx
     tx_even = radio->ft8_tx_even;
-    logged = FALSE; prepared_msg[0] = '\0'; cycles = 0;
+    prepared_msg[0] = '\0';
+    progress();
     dx_call[0] = dx_grid[0] = '\0';
-    if (state == ST_IDLE) skip_listed_decodes();
     state = ST_CALLING_CQ;
     msg_cq();
     snprintf(status, sizeof(status), "Calling CQ");
@@ -683,8 +747,11 @@ void ft8_qso_select_tx(int idx) {
     snprintf(status, sizeof(status), "Pick a station first");
     return;
   }
-  if (sent_report == 0) sent_report = -15;
-  logged = FALSE; prepared_msg[0] = '\0'; cycles = 0;
+  // A report picked by hand before one was measured: the placeholder is what
+  // goes out, so it is what is logged as sent.
+  if (!sent_ok) { sent_report = -15; sent_ok = TRUE; }
+  prepared_msg[0] = '\0';
+  progress();
   switch (idx) {
     case 1: state = ST_ANS_SENT_GRID;    msg_grid();    break;
     case 2: state = ST_CQ_SENT_REPORT;   msg_report();  break;
@@ -704,7 +771,8 @@ void ft8_qso_send_free(const char *text) {
   int j = 0;
   for (int i = 0; text[i] && j < 13; i++) msg[j++] = (char)g_ascii_toupper(text[i]);
   msg[j] = '\0';
-  logged = FALSE; prepared_msg[0] = '\0'; cycles = 0;
+  prepared_msg[0] = '\0';
+  progress();
   state = ST_FREE;
   tx_enabled = TRUE;
   set_pending("%s", msg);
