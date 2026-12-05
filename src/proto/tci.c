@@ -322,6 +322,23 @@ static void dispatch_set_frequency_b(RECEIVER *rx, long long hz) {
   g_idle_add(ext_set_frequency_b, f);
 }
 
+// A satellite split (SAT/RSAT) is the radio's, not the client's. In the
+// transponder's own frame -- the frame a digital-mode client works in -- it is
+// NOT a split: the uplink tracks the downlink and the station transmits where
+// it listens. So it is reported as split off, and a client's split_enable:false
+// or vfo:<rx>,1 (a TX frequency given in the DOWNLINK frame) is refused rather
+// than applied. JTDX sends split_enable:false whenever the rig reports a split
+// its own setting did not ask for, and re-sends it on every report: applied,
+// SPLIT_OFF put the transmitter on VFO A minus the LNB's LO -- a Pluto keyed at
+// ~740 MHz instead of 2400 -- and reported, it is a ping-pong with no end.
+static gboolean tci_sat_split(const RECEIVER *rx) {
+  return rx != NULL && (rx->split == SPLIT_SAT || rx->split == SPLIT_RSAT);
+}
+
+static gboolean tci_split_reported(const RECEIVER *rx) {
+  return rx != NULL && rx->split == SPLIT_ON;
+}
+
 static void dispatch_set_mode(RECEIVER *rx, int mode) {
   if (rx == NULL) return;
   MODE *m = g_new0(MODE, 1);
@@ -479,9 +496,14 @@ static gboolean tci_apply_state_idle(gpointer data) {
         if (r->transmitter != NULL) r->transmitter->xit = c->v;
         break;
       case TCI_OP_SPLIT:
-        // "on" says transmit on VFO B, which SAT/RSAT already do: a client that
-        // re-sends split_enable:true with every mode change must not demote a
-        // satellite split to a plain one.
+        // A satellite split is never changed from the network (see
+        // tci_sat_split): "on" is what SAT/RSAT already do, and "off" would
+        // move the transmitter off the uplink.
+        if (tci_sat_split(rx)) {
+          if (!c->b) log_info("tci: split_enable:false refused -- RX%d is in satellite split\n",
+                              rx->channel);
+          break;
+        }
         if (!c->b) rx->split = SPLIT_OFF;
         else if (rx->split == SPLIT_OFF) rx->split = SPLIT_ON;
         if (r->transmitter != NULL)
@@ -892,7 +914,18 @@ static void tci_handle_command(TCI_CLIENT *c, const char *token) {
       int ch = atoi(args[1]);
       long long hz = g_ascii_strtoll(args[2], NULL, 10);
       if (ch == 0)      dispatch_set_frequency(trx, hz);
-      else if (ch == 1) dispatch_set_frequency_b(trx, hz);
+      else if (ch == 1) {
+        if (tci_sat_split(trx)) {
+          // A client's VFO B is in the downlink frame; ours is the uplink.
+          log_info("tci: vfo:%d,1,%lld refused -- satellite split owns VFO B\n",
+                   rx_index, hz);
+          char r[64];
+          g_snprintf(r, sizeof(r), "vfo:%d,1,%lld;", rx_index, (long long)trx->frequency_b);
+          client_send_text(c, r);
+        } else {
+          dispatch_set_frequency_b(trx, hz);
+        }
+      }
     } else if (trx != NULL) {
       int ch = (nargs >= 2) ? atoi(args[1]) : 0;
       // VFO A is reported as the frequency actually being demodulated, which is
@@ -1068,7 +1101,7 @@ static void tci_handle_command(TCI_CLIENT *c, const char *token) {
       tci_dispatch_state(rx_index, TCI_OP_SPLIT, tci_argbool(args[1]), 0, 0.0);
     } else if (trx != NULL) {
       char r[48];
-      g_snprintf(r, sizeof(r), "split_enable:%d,%s;", rx_index, (trx->split != SPLIT_OFF) ? "true" : "false");
+      g_snprintf(r, sizeof(r), "split_enable:%d,%s;", rx_index, tci_split_reported(trx) ? "true" : "false");
       client_send_text(c, r);
     }
   } else if (!strcmp(name, "if")) {
@@ -1446,7 +1479,7 @@ static void tci_send_handshake(TCI_CLIENT *c) {
     client_send_text(c, r);
     g_snprintf(r, sizeof(r), "rit_offset:%d,%lld;", idx, (long long)t->rit);
     client_send_text(c, r);
-    g_snprintf(r, sizeof(r), "split_enable:%d,%s;", idx, (t->split != SPLIT_OFF) ? "true" : "false");
+    g_snprintf(r, sizeof(r), "split_enable:%d,%s;", idx, tci_split_reported(t) ? "true" : "false");
     client_send_text(c, r);
     // "Sent to the client when connected" (TCI 1.9, TX_ENABLE), and it was not.
     // A client that gates its transmit button on this never keys at all, and
@@ -1738,7 +1771,7 @@ void tci_notify_state(RECEIVER *rx) {
   tci_broadcast_text(line);
   g_snprintf(line, sizeof(line), "rit_offset:%d,%lld;", idx, (long long)rx->rit);
   tci_broadcast_text(line);
-  g_snprintf(line, sizeof(line), "split_enable:%d,%s;", idx, (rx->split != SPLIT_OFF) ? "true" : "false");
+  g_snprintf(line, sizeof(line), "split_enable:%d,%s;", idx, tci_split_reported(rx) ? "true" : "false");
   tci_broadcast_text(line);
   if (g_radio != NULL && g_radio->transmitter != NULL) {
     int txi = tci_tx_index();
