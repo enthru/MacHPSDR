@@ -59,23 +59,65 @@
 // TRUE when FT4 is the selected protocol.  FT4_NN*FT4_TX_SPS (241920) < the FT8
 // buffer size, so the shared wave[] buffer holds either waveform.
 #define TX_IS_FT4()     (radio && radio->ft8_proto)
+
+// Room for either protocol's symbols: FT4 has MORE (105) than FT8 (79).
+#define FT8_TONES_MAX   (FT4_NN > FT8_NN ? FT4_NN : FT8_NN)
 // UTC slot length in milliseconds (FT8 = 15 s, FT4 = 7.5 s).
 #define TX_SLOT_MS()    (TX_IS_FT4() ? 7500L : 15000L)
 
+// How late into its own slot a transmission may still start.  The reply to the
+// other station is decided by a decode of THEIR slot, and that decode can land
+// after OUR slot has begun: the decoder sees a transmission whole only in a
+// window ending after it (windows hop every 2 s, not on UTC), so for a DX at
+// dt 0 the answer is known anywhere from 13.1 to ~15.6 s into their slot, and
+// for a late DX later still.  Starting only on the boundary put roughly a
+// third to three quarters of all replies a whole cycle late (the repeat of the
+// previous message went out instead).  A late start reads as a positive dt at
+// the other end: FT8 starts nominally 0.5 s in, so 2 s is dt ≈ +1.5, inside
+// what every decoder searches; FT4's window is narrower.
+#define FT8_LATE_START_MS  2000
+#define FT4_LATE_START_MS  1000
+#define TX_LATE_START_MS() (TX_IS_FT4() ? FT4_LATE_START_MS : FT8_LATE_START_MS)
+
+// A replaced waveform is faded out over this many samples (10 ms) before the
+// new one starts from its own ramp — cutting a full-amplitude tone dead is a
+// key click.
+#define FT8_TX_FADE        480
+
 // ---- synthesized waveform (GTK thread writes, audio thread reads) ----------
-static float            wave[FT8_TX_SAMPLES];
-static volatile int     wave_len = 0;
+// TWO buffers, so a transmission already on the air can be replaced by the
+// message the QSO engine decided on a moment too late (see FT8_LATE_START_MS)
+// without writing under the reader.  Rules:
+//   - only the AUDIO thread changes `play`, and only under swap_mtx with a
+//     request pending (`swap_req` = 1 + buffer);
+//   - the GTK thread writes a buffer only while it is not `play` and no
+//     request names it: it reads `play` and clears any pending request under
+//     the lock, synthesises outside it, then posts the request under it.
+// The audio thread only ever TRIES the lock, so it never waits on the GTK
+// thread; a miss costs one sample of silence at the end of the fade.
+static float            wave[2][FT8_TX_SAMPLES];
+static int              wave_len[2] = { 0, 0 };
+static volatile gint    play = 0;          // buffer being clocked out
+static volatile gint    swap_req = 0;      // 0, or 1 + buffer to switch to
+static GMutex           swap_mtx;
+static int              fade_pos = 0;      // audio thread only
 static volatile gboolean have_wave = FALSE;
 
 // ---- transmit / scheduler state --------------------------------------------
-static volatile gboolean tx_active = FALSE;   // clocking the waveform out now
-static volatile long     tx_idx = 0;          // next sample index (audio thread)
+static volatile gint     tx_active = FALSE;   // clocking the waveform out now
+static volatile gint     tx_idx = 0;          // next sample index (audio thread)
 static gboolean          armed = FALSE;       // waiting for a slot boundary
 static gboolean          arm_even = FALSE;    // desired slot parity
 static long              last_started_slot = -1; // slot we last keyed up in
 static gboolean          we_keyed = FALSE;    // did we raise MOX (so we drop it)
 static guint             tick_id = 0;         // scheduler g_timeout id
 static gint64            key_time_ms = 0;     // when WE last raised MOX (watchdog, ms)
+
+// Wall clock; replaceable so tools/ft8_tx_offline.c can walk slots in no time.
+static gint64 (*clock_fn)(void) = NULL;
+static gint64 now_ms(void) {
+  return (clock_fn ? clock_fn() : g_get_real_time()) / 1000;
+}
 
 // Hard safety cap on how long our keying may hold MOX.  Derived from the actual
 // waveform length (FT8 ~12.64 s, FT4 ~5.04 s) plus a fixed margin: if the TX path
@@ -155,7 +197,8 @@ static void gfsk_pulse(int n_spsym, float bt, float *pulse) {
   }
 }
 
-static void synth_gfsk(const uint8_t *sym, int n_sym, int nsps, float bt, float f0) {
+static void synth_gfsk(float *out, int *out_len,
+                       const uint8_t *sym, int n_sym, int nsps, float bt, float f0) {
   const int n_wave = n_sym * nsps;
   const float dphi_peak = 2.0f * (float)M_PI / nsps;   // hmod = 1
 
@@ -182,18 +225,18 @@ static void synth_gfsk(const uint8_t *sym, int n_sym, int nsps, float bt, float 
 
   float phi = 0.0f;
   for (int k = 0; k < n_wave; k++) {
-    wave[k] = FT8_TX_AMPL * sinf(phi);
+    out[k] = FT8_TX_AMPL * sinf(phi);
     phi = fmodf(phi + dphi[k + nsps], 2.0f * (float)M_PI);
   }
   // Ramp the leading/trailing edges to suppress key clicks.
   int n_ramp = nsps / 8;
   for (int i = 0; i < n_ramp; i++) {
     float env = (1.0f - cosf(2.0f * (float)M_PI * i / (2 * n_ramp))) / 2.0f;
-    wave[i] *= env;
-    wave[n_wave - 1 - i] *= env;
+    out[i] *= env;
+    out[n_wave - 1 - i] *= env;
   }
 
-  wave_len = n_wave;
+  *out_len = n_wave;
   g_free(dphi);
   g_free(pulse);
 }
@@ -201,24 +244,32 @@ static void synth_gfsk(const uint8_t *sym, int n_sym, int nsps, float bt, float 
 // ===========================================================================
 // Slot scheduler (GTK main thread, ~100 ms tick).
 // ===========================================================================
+static void clear_swap(void) {
+  g_mutex_lock(&swap_mtx);
+  swap_req = 0;
+  g_mutex_unlock(&swap_mtx);
+}
+
 static gboolean tx_tick(gpointer data) {
-  if (!armed && !tx_active) { tick_id = 0; return G_SOURCE_REMOVE; }
+  (void)data;
+  if (!armed && !g_atomic_int_get(&tx_active)) { tick_id = 0; return G_SOURCE_REMOVE; }
 
   // Work in wall-clock milliseconds so FT4's 7.5 s slot boundaries (which fall on
   // half-seconds) are honoured; FT8's 15 s slots are a special case of the same.
-  gint64 now_ms = g_get_real_time() / 1000;
+  gint64 now = now_ms();
   long   slot_ms = TX_SLOT_MS();
-  long   slot = (long)(now_ms / slot_ms);
-  long   in_slot = (long)(now_ms % slot_ms);
+  long   slot = (long)(now / slot_ms);
+  long   in_slot = (long)(now % slot_ms);
 
-  if (tx_active) {
+  if (g_atomic_int_get(&tx_active)) {
+    int len = wave_len[g_atomic_int_get(&play)];
     // Safety watchdog: never let our keying hold MOX past the waveform length +
     // margin, even if the TX path stops pulling samples (tx_idx would stall).
-    gint64 max_ms = (gint64)wave_len * 1000 / FT8_TX_RATE + FT8_TX_MAX_MARGIN_MS;
-    if (we_keyed && key_time_ms && (now_ms - key_time_ms) > max_ms) {
-      log_error("ft8-tx: WATCHDOG — MOX held >%lldms (tx_idx=%ld/%d), forcing key-down\n",
-              (long long)max_ms, tx_idx, wave_len);
-      tx_active = FALSE;
+    gint64 max_ms = (gint64)len * 1000 / FT8_TX_RATE + FT8_TX_MAX_MARGIN_MS;
+    if (we_keyed && key_time_ms && (now - key_time_ms) > max_ms) {
+      log_error("ft8-tx: WATCHDOG — MOX held >%lldms (tx_idx=%d/%d), forcing key-down\n",
+              (long long)max_ms, g_atomic_int_get(&tx_idx), len);
+      g_atomic_int_set(&tx_active, FALSE);
       armed = FALSE;
       we_keyed = FALSE;
       set_mox(radio, FALSE);
@@ -226,27 +277,29 @@ static gboolean tx_tick(gpointer data) {
       return G_SOURCE_REMOVE;
     }
     // Key down once the whole waveform has been clocked into the TX chain.
-    if (tx_idx >= wave_len) {
-      tx_active = FALSE;
-      armed = FALSE;
+    if (g_atomic_int_get(&tx_idx) >= len && !g_atomic_int_get(&swap_req)) {
+      g_atomic_int_set(&tx_active, FALSE);
       if (we_keyed) { we_keyed = FALSE; set_mox(radio, FALSE); }
+      if (armed) return G_SOURCE_CONTINUE;   // next over already armed
       tick_id = 0;
       return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
   }
 
-  // Armed and waiting: key up early in the next matching-parity slot.  The 2 s
-  // window tolerates GTK timer jitter yet still leaves the waveform room to finish
-  // inside the slot (FT8 12.64 s / 15 s; FT4 5.04 s / 7.5 s).
-  if (have_wave && in_slot < 2000 && slot != last_started_slot &&
+  // Armed and waiting: key up early in a matching-parity slot.  The late-start
+  // window both absorbs GTK timer jitter and lets a reply decided just after
+  // the boundary still go out in this slot (see FT8_LATE_START_MS).
+  if (armed && have_wave && in_slot < TX_LATE_START_MS() && slot != last_started_slot &&
       ((slot % 2) == 0) == arm_even) {
     last_started_slot = slot;
-    tx_idx = 0;
-    tx_active = TRUE;
+    armed = FALSE;                      // consumed: an arm made during this over is the next one
+    clear_swap();
+    g_atomic_int_set(&tx_idx, 0);
+    g_atomic_int_set(&tx_active, TRUE);
     log_debug_area(LOG_TX, "ft8-tx: slot boundary reached, keying up (in_slot=%ldms even=%d mox=%d)\n",
             in_slot, arm_even, radio->mox);
-    key_time_ms = now_ms;               // arm the MOX safety watchdog
+    key_time_ms = now;                  // arm the MOX safety watchdog
     if (!radio->mox) { we_keyed = TRUE; set_mox(radio, TRUE); }
   }
   return G_SOURCE_CONTINUE;
@@ -255,23 +308,64 @@ static gboolean tx_tick(gpointer data) {
 // ===========================================================================
 // Public API
 // ===========================================================================
-gboolean ft8_tx_prepare(const char *text, float offset_hz) {
+// Encode `text` into tones; FALSE if it cannot be packed.
+static gboolean encode_tones(const char *text, uint8_t *tones, int *n_sym) {
   ftx_message_t msg;
   ftx_message_init(&msg);
-  if (ftx_message_encode(&msg, &hash_if, text) != FTX_MESSAGE_RC_OK) {
+  if (ftx_message_encode(&msg, &hash_if, text) != FTX_MESSAGE_RC_OK) return FALSE;
+  if (TX_IS_FT4()) { ft4_encode(msg.payload, tones); *n_sym = FT4_NN; }
+  else             { ft8_encode(msg.payload, tones); *n_sym = FT8_NN; }
+  return TRUE;
+}
+
+static void synth_into(int buf, const uint8_t *tones, int n_sym, float offset_hz) {
+  if (TX_IS_FT4())
+    synth_gfsk(wave[buf], &wave_len[buf], tones, n_sym, FT4_TX_SPS, GFSK_BT_FT4, offset_hz);
+  else
+    synth_gfsk(wave[buf], &wave_len[buf], tones, n_sym, FT8_TX_SPS, GFSK_BT_FT8, offset_hz);
+}
+
+gboolean ft8_tx_prepare(const char *text, float offset_hz) {
+  // Never under a running transmission — that is ft8_tx_replace()'s job.
+  if (g_atomic_int_get(&tx_active)) return FALSE;
+  uint8_t tones[FT8_TONES_MAX];
+  int n_sym = 0;
+  if (!encode_tones(text, tones, &n_sym)) {
     have_wave = FALSE;
     return FALSE;
   }
-  if (TX_IS_FT4()) {
-    uint8_t tones[FT4_NN];
-    ft4_encode(msg.payload, tones);
-    synth_gfsk(tones, FT4_NN, FT4_TX_SPS, GFSK_BT_FT4, offset_hz);
-  } else {
-    uint8_t tones[FT8_NN];
-    ft8_encode(msg.payload, tones);
-    synth_gfsk(tones, FT8_NN, FT8_TX_SPS, GFSK_BT_FT8, offset_hz);
-  }
+  clear_swap();
+  synth_into(g_atomic_int_get(&play), tones, n_sym, offset_hz);
   have_wave = TRUE;
+  return TRUE;
+}
+
+gboolean ft8_tx_replace(const char *text, float offset_hz) {
+  if (!g_atomic_int_get(&tx_active)) return FALSE;
+  gint64 now = now_ms();
+  long slot_ms = TX_SLOT_MS();
+  // Only inside the late-start window of the slot this transmission began in;
+  // past it the new message waits for our next slot as before.
+  if ((long)(now / slot_ms) != last_started_slot || (now % slot_ms) >= TX_LATE_START_MS())
+    return FALSE;
+  uint8_t tones[FT8_TONES_MAX];
+  int n_sym = 0;
+  if (!encode_tones(text, tones, &n_sym)) return FALSE;
+
+  g_mutex_lock(&swap_mtx);
+  swap_req = 0;                       // a request not yet taken is superseded
+  int spare = 1 - play;               // stable: nothing switches with no request
+  g_mutex_unlock(&swap_mtx);
+
+  synth_into(spare, tones, n_sym, offset_hz);
+
+  g_mutex_lock(&swap_mtx);
+  swap_req = 1 + spare;
+  g_mutex_unlock(&swap_mtx);
+  have_wave = TRUE;
+  key_time_ms = now;                  // the over now runs a full waveform from here
+  log_debug_area(LOG_TX, "ft8-tx: message replaced %ldms into the slot\n",
+                 (long)(now % slot_ms));
   return TRUE;
 }
 
@@ -283,30 +377,57 @@ void ft8_tx_arm(gboolean tx_even) {
   log_debug_area(LOG_TX, "ft8-tx: armed for %s slots, waiting for boundary\n",
           tx_even ? "even" : "odd");
   arm_even = tx_even;
-  // Anchor on the current slot so we never start mid-slot: fire only when the
-  // clock advances into a new slot of the desired parity.
-  last_started_slot = (long)((g_get_real_time() / 1000) / TX_SLOT_MS());
   armed = TRUE;
-  if (tick_id == 0) {
+  if (tick_id == 0 && !clock_fn) {
     tick_id = g_timeout_add(100, tx_tick, NULL);
   }
 }
 
 void ft8_tx_disarm(void) {
   armed = FALSE;
-  tx_active = FALSE;
+  g_atomic_int_set(&tx_active, FALSE);
+  clear_swap();
   if (we_keyed) { we_keyed = FALSE; set_mox(radio, FALSE); }
   // tx_tick removes itself on the next fire now that armed/tx_active are clear.
 }
 
 gboolean ft8_tx_active(void) {
-  return tx_active;
+  return g_atomic_int_get(&tx_active);
 }
 
 float ft8_tx_next_sample(void) {
-  if (!tx_active) return 0.0f;
-  long i = tx_idx;
-  if (i >= wave_len) return 0.0f;
-  tx_idx = i + 1;
-  return wave[i];
+  if (!g_atomic_int_get(&tx_active)) return 0.0f;
+  int b = g_atomic_int_get(&play);
+  int i = g_atomic_int_get(&tx_idx);
+
+  if (g_atomic_int_get(&swap_req)) {
+    // A replacement is waiting: fade the current waveform out first...
+    if (fade_pos < FT8_TX_FADE) {
+      float env = 1.0f - (float)(fade_pos + 1) / FT8_TX_FADE;
+      fade_pos++;
+      if (i >= wave_len[b]) return 0.0f;
+      g_atomic_int_set(&tx_idx, i + 1);
+      return wave[b][i] * env;
+    }
+    // ...then switch, without ever waiting on the GTK thread.
+    if (!g_mutex_trylock(&swap_mtx)) return 0.0f;
+    if (swap_req) {
+      b = swap_req - 1;
+      g_atomic_int_set(&tx_idx, 0);
+      g_atomic_int_set(&play, b);
+      swap_req = 0;
+    }
+    g_mutex_unlock(&swap_mtx);
+    fade_pos = 0;
+    i = g_atomic_int_get(&tx_idx);
+  } else if (fade_pos) {
+    fade_pos = 0;                         // a request withdrawn mid-fade
+  }
+
+  if (i >= wave_len[b]) return 0.0f;
+  g_atomic_int_set(&tx_idx, i + 1);
+  return wave[b][i];
 }
+
+void ft8_tx_set_clock(gint64 (*fn)(void)) { clock_fn = fn; }
+void ft8_tx_tick(void) { tx_tick(NULL); }

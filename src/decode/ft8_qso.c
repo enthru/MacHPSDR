@@ -374,7 +374,11 @@ static void handle_decode(const FT8_DECODE *d) {
 
   switch (state) {
     case ST_CALLING_CQ:
-      // Someone answered: "MYCALL DXCALL GRID".
+      // Someone answered: "MYCALL DXCALL GRID" (or straight with a report).
+      // A sign-off or roger is the tail of a QSO already over — typically the
+      // last partner's 73 — and answering it with a report starts a QSO with a
+      // station that has stopped listening.
+      if (is_73(d->extra) || is_rr73(d->extra) || has_roger(d->extra)) break;
       set_dx(d->call_de, d->extra);
       sent_report = clamp_report(d->snr);
       msg_report();
@@ -436,6 +440,19 @@ static void handle_decode(const FT8_DECODE *d) {
   }
 }
 
+// FT8 goes out only through the DIGU branch of add_mic_sample().
+static gboolean tx_mode_ok(void) {
+  return radio && radio->can_transmit && radio->transmitter &&
+         transmitter_get_mode(radio->transmitter) == DIGU;
+}
+
+// Mark every decode already listed as handled, so a sequence started now acts
+// only on what is decoded from here on (not on the last partner's 73).
+static void skip_listed_decodes(void) {
+  FT8_DECODE d[64];
+  last_n = ft8_decoder_get_decodes(d, 64, last_utc);
+}
+
 // ---- poll timer (GTK main thread) ------------------------------------------
 static gboolean qso_poll(gpointer data) {
   if (state == ST_IDLE) { prev_active = FALSE; prev_txen = FALSE; return G_SOURCE_CONTINUE; }
@@ -478,9 +495,27 @@ static gboolean qso_poll(gpointer data) {
   }
   prev_active = act;
 
-  // 3) (Re)arm the pending message once per cycle for our next matching slot.
-  // Arming exactly once (not every poll) keeps the scheduler's slot anchor
-  // stable, so we never accidentally skip our own slot.  Gated by Enable Tx.
+  // 3) The reply was decided after our slot began and the previous message is
+  // already going out: swap it in while the over is young enough to restart
+  // (ft8_tx_replace refuses otherwise, and it waits for the next slot below).
+  if (need_arm && have_pending && tx_enabled && act && state != ST_IDLE &&
+      strcmp(pending_msg, prepared_msg) != 0 &&
+      ft8_tx_replace(pending_msg, (float)radio->ft8_tx_offset)) {
+    log_info("ft8-qso: late reply, replacing the over with '%s'\n", pending_msg);
+    snprintf(prepared_msg, sizeof(prepared_msg), "%s", pending_msg);
+    need_arm = FALSE;
+  }
+
+  // 4) (Re)arm the pending message once per cycle for our next matching slot.
+  // Gated by Enable Tx, and by a transmitter that can send it: the waveform is
+  // substituted for the mic only in DIGU (transmitter.c), so in any other mode
+  // MOX would put the microphone on the air until the watchdog dropped it.
+  if (need_arm && have_pending && tx_enabled && !act && state != ST_IDLE &&
+      !tx_mode_ok()) {
+    ft8_qso_set_tx_enabled(FALSE);
+    snprintf(status, sizeof(status), "Tx needs DIGU on a radio that transmits");
+    log_error("ft8-qso: not arming — transmitter mode is not DIGU or the radio cannot transmit\n");
+  }
   if (need_arm && have_pending && tx_enabled && !act && state != ST_IDLE) {
     if (strcmp(pending_msg, prepared_msg) != 0) {
       if (ft8_tx_prepare(pending_msg, (float)radio->ft8_tx_offset))
@@ -507,7 +542,10 @@ static gboolean qso_poll(gpointer data) {
 // ===========================================================================
 void ft8_qso_init(void) {
   worked_load();
-  if (poll_id == 0) poll_id = g_timeout_add(500, qso_poll, NULL);
+  // 200 ms: a reply decided just after our slot began has the late-start
+  // window (2 s FT8, 1 s FT4) to reach the encoder; a 500 ms poll spent a
+  // quarter of FT4's of it waiting.
+  if (poll_id == 0) poll_id = g_timeout_add(200, qso_poll, NULL);
 }
 
 void ft8_qso_start_cq(void) {
@@ -522,8 +560,7 @@ void ft8_qso_start_cq(void) {
   tx_even = radio->ft8_tx_even;
   logged = FALSE;
   prepared_msg[0] = '\0';
-  last_utc[0] = '\0';
-  last_n = 0;
+  skip_listed_decodes();
   cycles = 0;
   state = ST_CALLING_CQ;
   tx_enabled = TRUE;
@@ -636,6 +673,7 @@ void ft8_qso_select_tx(int idx) {
     tx_even = radio->ft8_tx_even;
     logged = FALSE; prepared_msg[0] = '\0'; cycles = 0;
     dx_call[0] = dx_grid[0] = '\0';
+    if (state == ST_IDLE) skip_listed_decodes();
     state = ST_CALLING_CQ;
     msg_cq();
     snprintf(status, sizeof(status), "Calling CQ");

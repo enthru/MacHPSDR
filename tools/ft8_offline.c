@@ -66,7 +66,17 @@
 #include <ft8/encode.h>
 #include <ft8/constants.h>
 
+#include <gtk/gtk.h>
+#include "discovered.h"
+#include "adc.h"
+#include "dac.h"
+#include "receiver.h"
+#include "transmitter.h"
+#include "wideband.h"
+#include "radio.h"
+
 #include "ft8_decoder.h"
+#include "ft8_encoder.h"
 #include "ft8_pskreporter.h"
 #include "wsjtx_wire.h"
 
@@ -367,6 +377,161 @@ static void run_noise_control(void) {
   check(n_seen == 0, "%d decodes from 45 s of noise", n_seen);
 }
 
+// ---- the application's own transmitter -------------------------------------
+// ft8_encoder.c, linked as it is in the app, its clock replaced and its
+// scheduler ticked every 100 ms of audio the way its GLib timer ticks it.  What
+// it emits goes through the decoder above, so this is the TX path checked
+// against the RX path (the modulator further up is a separate construction;
+// this one is the code that keys the radio).  The global RADIO and set_mox()
+// are the two things the encoder reaches outside itself for.
+RADIO *radio;
+static gint64 tx_now_us = 0;
+static gint64 tx_clock(void) { return tx_now_us; }
+#define MAX_KEYS 16
+static double key_up[MAX_KEYS], key_down[MAX_KEYS];
+static int    n_up = 0, n_down = 0;
+static double scene_t = 0.0;
+void set_mox(RADIO *r, gboolean state) {
+  if (r == NULL || r->mox == state) return;
+  r->mox = state;
+  if (state && n_up < MAX_KEYS)    key_up[n_up++] = scene_t;
+  if (!state && n_down < MAX_KEYS) key_down[n_down++] = scene_t;
+}
+
+// One scripted action at a scene time.
+typedef enum { ACT_PREPARE, ACT_ARM_ODD, ACT_REPLACE } ACT_KIND;
+typedef struct {
+  double      at;         // seconds from the scene's first sample
+  ACT_KIND    kind;
+  const char *text;
+  gboolean    want;       // what prepare/replace must return
+} TX_ACT;
+
+static void run_tx_case(const char *name, int ft4, double scene_len,
+                        const TX_ACT *acts, int n_acts,
+                        const char *const *want_msg, const int *want_slot,
+                        const double *want_dt, int n_want,
+                        const char *const *never) {
+  const double slot_len = ft4 ? 7.5 : 15.0;
+  const long   n_scene = (long)(scene_len * AUDIO_RATE);
+  const float  level = 0.12f;                 // the 0.9 peak brought to band level
+  float *scene = g_malloc0(sizeof(float) * n_scene);
+
+  printf("\n%s\n", name);
+  radio->ft8_proto = ft4;
+  radio->mox = FALSE;
+  n_up = n_down = 0;
+  ft8_tx_set_clock(tx_clock);
+  ft8_tx_disarm();
+
+  int next = 0;
+  float max_step = 0.0f, prev = 0.0f;
+  for (long k = 0; k < n_scene; k++) {
+    scene_t = (double)k / AUDIO_RATE;
+    tx_now_us = (gint64)((BASE_EPOCH + scene_t) * 1e6);
+    while (next < n_acts && scene_t >= acts[next].at) {
+      const TX_ACT *a = &acts[next++];
+      if (a->kind == ACT_ARM_ODD) { ft8_tx_arm(FALSE); continue; }
+      gboolean got = a->kind == ACT_PREPARE ? ft8_tx_prepare(a->text, 1200.0f)
+                                            : ft8_tx_replace(a->text, 1200.0f);
+      check(got == a->want, "%5.2f s: %s '%s' %s", scene_t,
+            a->kind == ACT_PREPARE ? "prepare" : "replace", a->text,
+            got ? "accepted" : "refused");
+    }
+    if (k % (AUDIO_RATE / 10) == 0) ft8_tx_tick();
+    float v = ft8_tx_next_sample();
+    // A hard cut of a 0.9-peak tone steps by up to 0.9; a continuous-phase tone
+    // at ~1.2 kHz moves at most 2*pi*1250/48000*0.9 ~ 0.15 per sample.
+    if (fabsf(v - prev) > max_step) max_step = fabsf(v - prev);
+    prev = v;
+    scene[k] = v * level;
+  }
+  ft8_tx_disarm();
+  ft8_tx_set_clock(NULL);
+
+  for (int i = 0; i < n_up; i++)
+    printf("    key up %6.2f s, down %6.2f s\n", key_up[i], i < n_down ? key_down[i] : -1.0);
+  check(max_step < 0.2f, "largest sample step %.3f: no hard cut anywhere, a swap included",
+        max_step);
+  check(n_down == n_up, "every key-up has its key-down (%d / %d)", n_up, n_down);
+  for (int i = 0; i < n_up && i < n_down; i++) {
+    double slot_end = (floor(key_up[i] / slot_len) + 1.0) * slot_len;
+    check(key_down[i] < slot_end, "over %d keyed down at %.2f s, inside its slot (ends %.1f)",
+          i + 1, key_down[i], slot_end);
+  }
+
+  add_noise(scene, n_scene, 0.05f);
+  reset_collect();
+  ft8_decoder_set_protocol(ft4);
+  ft8_decoder_set_enabled(FALSE);
+  ft8_decoder_set_enabled(TRUE);
+  feed(scene, n_scene);
+  g_free(scene);
+  dump();
+
+  check(n_seen == n_want, "%d decodes, %d expected", n_seen, n_want);
+  for (int i = 0; i < n_want; i++) {
+    char utc[8];
+    slot_label(utc, want_slot[i], slot_len);
+    const SEEN *d = find(want_msg[i], utc);
+    check(d != NULL, "slot %s carries '%s'", utc, want_msg[i]);
+    if (d) {
+      check(fabsf(d->dt - (float)want_dt[i]) < 0.25f, "slot %s dt %+.2f s (keyed %+.2f)",
+            utc, d->dt, want_dt[i]);
+      check(fabsf(d->freq - 1200.0f) < 6.0f, "slot %s freq %.1f Hz (sent 1200)", utc, d->freq);
+    }
+  }
+  for (int i = 0; never && never[i]; i++)
+    check(count_text(never[i]) == 0, "'%s' never decoded: it was replaced before it got out",
+          never[i]);
+}
+
+static void run_tx_cases(void) {
+  radio = g_new0(RADIO, 1);
+  radio->can_transmit = TRUE;
+
+  // FT8, odd slots.  A reply decided 0.9 s into our slot replaces the repeat
+  // already on the air (the case that sent a third or more of all replies a
+  // cycle late); one decided 2.5 s in waits; a slot armed 0.8 s in starts
+  // late rather than a cycle later, and one armed 2.5 s in does not start.
+  // dt is what the far end measures: keyed at t, the waveform's own start, less
+  // the nominal 0.5 s.
+  static const TX_ACT ft8_acts[] = {
+    {   5.0, ACT_PREPARE, "OH3AD TF1A HP94", TRUE  },
+    {   5.0, ACT_ARM_ODD, NULL,              TRUE  },
+    {  15.9, ACT_REPLACE, "OH3AD TF1A R-07", TRUE  },   // late reply: swapped in
+    {  28.0, ACT_ARM_ODD, NULL,              TRUE  },   // repeat, keys at 45.0
+    {  47.5, ACT_REPLACE, "OH3AD TF1A RR73", FALSE },   // too far in: refused
+    {  63.0, ACT_PREPARE, "CQ TF1A HP94",    TRUE  },
+    {  75.8, ACT_ARM_ODD, NULL,              TRUE  },   // late start
+    { 107.5, ACT_ARM_ODD, NULL,              TRUE  },   // past the window: waits
+  };
+  static const char *const ft8_msgs[] = { "OH3AD TF1A R-07", "OH3AD TF1A R-07", "CQ TF1A HP94" };
+  static const int    ft8_slots[] = { 1, 3, 5 };
+  static const double ft8_dt[]    = { 0.9 + 0.01 - 0.5, -0.5, 0.8 - 0.5 };
+  static const char *const ft8_never[] = { "OH3AD TF1A HP94", "OH3AD TF1A RR73", NULL };
+  run_tx_case("FT8 transmitter: late reply swapped in, late start, refusals", 0, 120.0,
+              ft8_acts, (int)G_N_ELEMENTS(ft8_acts), ft8_msgs, ft8_slots, ft8_dt,
+              (int)G_N_ELEMENTS(ft8_msgs), ft8_never);
+  check(n_up == 3, "keyed up %d times: slots 1, 3 and 5, never slot 7 (armed 2.5 s in)", n_up);
+
+  // FT4: 7.5 s slots, a 1 s late window.
+  static const TX_ACT ft4_acts[] = {
+    {  1.0, ACT_PREPARE, "OH3AD TF1A HP94", TRUE  },
+    {  1.0, ACT_ARM_ODD, NULL,              TRUE  },
+    {  8.1, ACT_REPLACE, "OH3AD TF1A R-07", TRUE  },
+    { 13.0, ACT_ARM_ODD, NULL,              TRUE  },
+    { 23.8, ACT_REPLACE, "OH3AD TF1A RR73", FALSE },
+  };
+  static const char *const ft4_msgs[] = { "OH3AD TF1A R-07", "OH3AD TF1A R-07" };
+  static const int    ft4_slots[] = { 1, 3 };
+  static const double ft4_dt[]    = { 0.6 + 0.01 - 0.5, -0.5 };
+  static const char *const ft4_never[] = { "OH3AD TF1A HP94", "OH3AD TF1A RR73", NULL };
+  run_tx_case("FT4 transmitter: late reply swapped in, refusal past 1 s", 1, 37.5,
+              ft4_acts, (int)G_N_ELEMENTS(ft4_acts), ft4_msgs, ft4_slots, ft4_dt,
+              (int)G_N_ELEMENTS(ft4_msgs), ft4_never);
+}
+
 // ---- WSJT-X UDP wire format ------------------------------------------------
 // The logger side (RUMlogNG, JTAlert, Log4OM) is a QDataStream reader of
 // NetworkMessage.hpp: one byte out of place and every field after it is read
@@ -543,6 +708,7 @@ int main(int argc, char **argv) {
                "CQ TF1A HP94", 1000.0f, 0.12f, NULL, 0.0f, 0.0f)) return 1;
 
   run_noise_control();
+  run_tx_cases();
   run_wsjtx_wire();
 
   printf("\n%s\n", failures ? "ft8_offline: FAILED" : "ft8_offline: all checks passed");

@@ -985,10 +985,10 @@ sstv_offline$(EXE): tools/sstv_offline.c sstv_encoder.o sstv_decoder.o image_sav
 #   make ft8-offline && ./ft8_offline --selftest
 .PHONY: ft8-offline
 ft8-offline: ft8_offline$(EXE)
-ft8_offline$(EXE): tools/ft8_offline.c ft8_decoder.o wsjtx_wire.o log.o $(FT8_LIB_OBJS)
+ft8_offline$(EXE): tools/ft8_offline.c ft8_decoder.o ft8_encoder.o wsjtx_wire.o log.o $(FT8_LIB_OBJS)
 	$(CC) $(CFLAGS) $(OPTIONS) $(SRC_INCLUDES) $(GTKINCLUDES) $(BREW_INCLUDES) \
 	  $(FT8_INCLUDES) $(shell pkg-config --cflags glib-2.0) -o $@ tools/ft8_offline.c \
-	  ft8_decoder.o wsjtx_wire.o log.o $(FT8_LIB_OBJS) \
+	  ft8_decoder.o ft8_encoder.o wsjtx_wire.o log.o $(FT8_LIB_OBJS) \
 	  $(shell pkg-config --libs glib-2.0) -lm
 
 # Headless CW harness: the encoder's audio straight back into the decoder, plus

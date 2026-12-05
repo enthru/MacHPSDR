@@ -2054,7 +2054,13 @@ void add_receivers(RADIO *r) {
   value=getProperty("radio.apt_rotate");
   if(value!=NULL) r->apt_rotate=atoi(value);
   value=getProperty("radio.ft8_tx_offset");
-  if(value!=NULL) r->ft8_tx_offset=atoi(value);
+  if(value!=NULL) {
+    // Same band the panadapter's Shift-click places it in: a props value is
+    // not trusted, and an offset outside the TX filter sends nothing.
+    r->ft8_tx_offset=atoi(value);
+    if(r->ft8_tx_offset<200) r->ft8_tx_offset=200;
+    if(r->ft8_tx_offset>2800) r->ft8_tx_offset=2800;
+  }
   value=getProperty("radio.ft8_tx_even");
   if(value!=NULL) r->ft8_tx_even=atoi(value);
   value=getProperty("radio.ft8_cq_dir");

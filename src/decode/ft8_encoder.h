@@ -38,9 +38,18 @@
 // key TX; call ft8_tx_arm() to schedule the actual transmission.
 extern gboolean ft8_tx_prepare(const char *text, float offset_hz);
 
+// Replace the message of a transmission that is ALREADY on the air, provided it
+// began in this slot no more than the late-start window ago (2 s FT8, 1 s FT4):
+// the old waveform fades out and the new one starts from its first symbol.
+// FALSE (nothing changed) when no transmission is running, it is too far in,
+// or the text cannot be encoded — the caller then sends it next slot.
+extern gboolean ft8_tx_replace(const char *text, float offset_hz);
+
 // Arm a one-shot transmission on the next matching UTC slot.  tx_even selects
 // the slot parity: TRUE => slots beginning at an even 15-second index
 // (…:00, :30), FALSE => odd (…:15, :45).  Requires a prepared waveform.
+// A matching slot that began less than the late-start window ago counts: the
+// transmission starts at once, late, rather than a whole cycle later.
 // Starts the slot scheduler; MOX is raised automatically at the slot boundary
 // and dropped when the waveform finishes.
 extern void ft8_tx_arm(gboolean tx_even);
@@ -54,5 +63,10 @@ extern gboolean ft8_tx_active(void);
 // Next 48 kHz waveform sample for the TX chain; 0.0 when idle/exhausted.
 // Called from the audio/TX thread via add_mic_sample().  Cheap, lock-free.
 extern float ft8_tx_next_sample(void);
+
+// Test seams for tools/ft8_tx_offline.c: a clock replacing g_get_real_time()
+// (with one set, ft8_tx_arm() starts no GLib timer) and one scheduler tick.
+extern void ft8_tx_set_clock(gint64 (*fn)(void));
+extern void ft8_tx_tick(void);
 
 #endif
