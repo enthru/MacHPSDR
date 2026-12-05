@@ -79,6 +79,19 @@
 #define FT4_LATE_START_MS  1000
 #define TX_LATE_START_MS() (TX_IS_FT4() ? FT4_LATE_START_MS : FT8_LATE_START_MS)
 
+// Past that window a transmission may still begin, CUT: it starts at the point
+// of the waveform a start at the end of the window would have reached by now,
+// so it keys down where that one would (inside the slot) and the far end sees
+// the same dt; what is lost is the head, which the decoder survives up to a
+// point (two of FT8's three Costas arrays are still there).  A station is
+// answered by a double-click on a decode that lands 13-16 s into ITS slot, so
+// with the panel's refresh and a hand on the mouse the click is typically 1-4 s
+// into ours: the 2 s window alone sent most answers a whole cycle late.
+// The limits are measured in tools/ft8_offline.c, not guessed.
+#define FT8_CUT_START_MS   4000
+#define FT4_CUT_START_MS   2000
+#define TX_CUT_START_MS()  (TX_IS_FT4() ? FT4_CUT_START_MS : FT8_CUT_START_MS)
+
 // A replaced waveform is faded out over this many samples (10 ms) before the
 // new one starts from its own ramp — cutting a full-amplitude tone dead is a
 // key click.
@@ -101,6 +114,11 @@ static volatile gint    play = 0;          // buffer being clocked out
 static volatile gint    swap_req = 0;      // 0, or 1 + buffer to switch to
 static GMutex           swap_mtx;
 static int              fade_pos = 0;      // audio thread only
+static volatile gint    swap_idx = 0;      // where the switched-to waveform starts (under swap_mtx)
+// A cut start begins mid-waveform, at full amplitude: ramp it in over
+// FT8_TX_FADE samples from this index (-1 = none).  Set by the GTK thread only
+// while no transmission runs; cleared by the audio thread at a swap.
+static volatile gint    ramp_from = -1;
 static volatile gboolean have_wave = FALSE;
 
 // ---- transmit / scheduler state --------------------------------------------
@@ -244,6 +262,15 @@ static void synth_gfsk(float *out, int *out_len,
 // ===========================================================================
 // Slot scheduler (GTK main thread, ~100 ms tick).
 // ===========================================================================
+// The sample a transmission starting `in_slot` ms into its slot begins at: 0
+// inside the late-start window, past it the head a start at the end of the
+// window would already have sent (see FT8_CUT_START_MS).
+static int start_index(long in_slot) {
+  long late = TX_LATE_START_MS();
+  if (in_slot <= late) return 0;
+  return (int)((in_slot - late) * (FT8_TX_RATE / 1000));
+}
+
 static void clear_swap(void) {
   g_mutex_lock(&swap_mtx);
   swap_req = 0;
@@ -289,13 +316,19 @@ static gboolean tx_tick(gpointer data) {
 
   // Armed and waiting: key up early in a matching-parity slot.  The late-start
   // window both absorbs GTK timer jitter and lets a reply decided just after
-  // the boundary still go out in this slot (see FT8_LATE_START_MS).
-  if (armed && have_wave && in_slot < TX_LATE_START_MS() && slot != last_started_slot &&
+  // the boundary still go out in this slot (see FT8_LATE_START_MS); past it,
+  // up to the cut-start limit, it goes out without its head.
+  if (armed && have_wave && in_slot < TX_CUT_START_MS() && slot != last_started_slot &&
       ((slot % 2) == 0) == arm_even) {
     last_started_slot = slot;
     armed = FALSE;                      // consumed: an arm made during this over is the next one
     clear_swap();
-    g_atomic_int_set(&tx_idx, 0);
+    int idx = start_index(in_slot);
+    if (idx > 0)
+      log_info("ft8-tx: keying %ld ms into the slot, the first %.2f s of the message cut\n",
+               in_slot, (double)idx / FT8_TX_RATE);
+    g_atomic_int_set(&ramp_from, idx > 0 ? idx : -1);
+    g_atomic_int_set(&tx_idx, idx);
     g_atomic_int_set(&tx_active, TRUE);
     log_debug_area(LOG_TX, "ft8-tx: slot boundary reached, keying up (in_slot=%ldms even=%d mox=%d)\n",
             in_slot, arm_even, radio->mox);
@@ -349,9 +382,10 @@ gboolean ft8_tx_replace(const char *text, float offset_hz, gboolean tx_even) {
   if (((last_started_slot % 2) == 0) != tx_even) return FALSE;
   gint64 now = now_ms();
   long slot_ms = TX_SLOT_MS();
-  // Only inside the late-start window of the slot this transmission began in;
+  // Only inside the cut-start limit of the slot this transmission began in;
   // past it the new message waits for our next slot as before.
-  if ((long)(now / slot_ms) != last_started_slot || (now % slot_ms) >= TX_LATE_START_MS())
+  long in_slot = (long)(now % slot_ms);
+  if ((long)(now / slot_ms) != last_started_slot || in_slot >= TX_CUT_START_MS())
     return FALSE;
   uint8_t tones[FT8_TONES_MAX];
   int n_sym = 0;
@@ -364,13 +398,17 @@ gboolean ft8_tx_replace(const char *text, float offset_hz, gboolean tx_even) {
 
   synth_into(spare, tones, n_sym, offset_hz);
 
+  // The switch happens after the fade-out, so the new waveform starts where a
+  // transmission keyed THEN would (cut past the late-start window).
+  int idx = start_index(in_slot + FT8_TX_FADE * 1000L / FT8_TX_RATE);
   g_mutex_lock(&swap_mtx);
+  swap_idx = idx;
   swap_req = 1 + spare;
   g_mutex_unlock(&swap_mtx);
   have_wave = TRUE;
   key_time_ms = now;                  // the over now runs a full waveform from here
-  log_debug_area(LOG_TX, "ft8-tx: message replaced %ldms into the slot\n",
-                 (long)(now % slot_ms));
+  log_debug_area(LOG_TX, "ft8-tx: message replaced %ldms into the slot (from sample %d)\n",
+                 in_slot, idx);
   return TRUE;
 }
 
@@ -418,7 +456,8 @@ float ft8_tx_next_sample(void) {
     if (!g_mutex_trylock(&swap_mtx)) return 0.0f;
     if (swap_req) {
       b = swap_req - 1;
-      g_atomic_int_set(&tx_idx, 0);
+      g_atomic_int_set(&tx_idx, swap_idx);
+      g_atomic_int_set(&ramp_from, swap_idx > 0 ? swap_idx : -1);
       g_atomic_int_set(&play, b);
       swap_req = 0;
     }
@@ -431,6 +470,9 @@ float ft8_tx_next_sample(void) {
 
   if (i >= wave_len[b]) return 0.0f;
   g_atomic_int_set(&tx_idx, i + 1);
+  int r = g_atomic_int_get(&ramp_from);
+  if (r >= 0 && i >= r && i < r + FT8_TX_FADE)
+    return wave[b][i] * (float)(i - r + 1) / FT8_TX_FADE;
   return wave[b][i];
 }
 

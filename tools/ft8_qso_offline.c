@@ -279,6 +279,33 @@ static void case_cq(void) {
   g_free(log);
 }
 
+// Enable Tx with no QSO under way calls CQ; with no callsign it refuses and
+// stays off.
+static void case_enable_calls_cq(void) {
+  printf("\nEnable Tx from idle: calls CQ (and refuses with no callsign)\n");
+  reset_band();
+  hear(1, "TF1A", "OLD1X", "73", -1.0f);
+  ft8_qso_set_tx_enabled(TRUE);
+  step();
+  our_slot(2);
+  our_slot(4);
+  dump_sent();
+  check(state == ST_CALLING_CQ && tx_enabled, "calling CQ with Tx enabled");
+  check(sent_is(0, "CQ TF1A HP94", 2) && sent_is(1, "CQ TF1A HP94", 4),
+        "CQ in slots 2 and 4, OLD1X's 73 not answered");
+
+  reset_band();
+  char keep[sizeof(radio->station_call)];
+  g_strlcpy(keep, radio->station_call, sizeof(keep));
+  radio->station_call[0] = '\0';
+  ft8_qso_set_tx_enabled(TRUE);
+  step();
+  our_slot(2);
+  check(state == ST_IDLE && !tx_enabled && n_sent == 0, "no callsign: stays idle, Tx off");
+  check(strstr(status, "callsign") != NULL, "and says why (\"%s\")", status);
+  g_strlcpy(radio->station_call, keep, sizeof(radio->station_call));
+}
+
 // A caller who skips Tx1 and sends a report straight away gets the roger.
 static void case_cq_direct_report(void) {
   printf("\nCall CQ, answered straight with a report: roger-report, 73\n");
@@ -402,6 +429,7 @@ int main(int argc, char **argv) {
   case_late_rr73();
   case_early_rr73();
   case_cq();
+  case_enable_calls_cq();
   case_cq_direct_report();
   case_parity();
   case_manual();

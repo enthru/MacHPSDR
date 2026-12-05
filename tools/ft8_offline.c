@@ -493,47 +493,55 @@ static void run_tx_cases(void) {
   radio = g_new0(RADIO, 1);
   radio->can_transmit = TRUE;
 
+
   // FT8, odd slots.  A reply decided 0.9 s into our slot replaces the repeat
   // already on the air (the case that sent a third or more of all replies a
-  // cycle late); one decided 2.5 s in waits; a slot armed 0.8 s in starts
-  // late rather than a cycle later, and one armed 2.5 s in does not start.
-  // dt is what the far end measures: keyed at t, the waveform's own start, less
-  // the nominal 0.5 s.
+  // cycle late), and one decided 2.5 s in replaces it CUT; one decided 4.6 s in
+  // waits.  A slot armed 0.8 s in starts late rather than a cycle later, one
+  // armed 2.5 s in starts cut, one armed 4.5 s in does not start.  dt is what
+  // the far end measures: keyed at t, the waveform's own start, less the
+  // nominal 0.5 s — and for a cut start, the start it stands in for (2.0 s).
   static const TX_ACT ft8_acts[] = {
     {   5.0, ACT_PREPARE, "OH3AD TF1A HP94", TRUE  },
     {   5.0, ACT_ARM_ODD, NULL,              TRUE  },
     {  15.5, ACT_REPLACE_EVEN, "OH3AD TF1A RR73", FALSE }, // wrong parity: refused
     {  15.9, ACT_REPLACE, "OH3AD TF1A R-07", TRUE  },   // late reply: swapped in
     {  28.0, ACT_ARM_ODD, NULL,              TRUE  },   // repeat, keys at 45.0
-    {  47.5, ACT_REPLACE, "OH3AD TF1A RR73", FALSE },   // too far in: refused
+    {  47.5, ACT_REPLACE, "OH3AD TF1A RR73", TRUE  },   // later still: swapped in cut
     {  63.0, ACT_PREPARE, "CQ TF1A HP94",    TRUE  },
     {  75.8, ACT_ARM_ODD, NULL,              TRUE  },   // late start
-    { 107.5, ACT_ARM_ODD, NULL,              TRUE  },   // past the window: waits
+    {  79.6, ACT_REPLACE, "OH3AD TF1A 73",   FALSE },   // past the cut limit: refused
+    { 107.5, ACT_ARM_ODD, NULL,              TRUE  },   // cut start
+    { 139.5, ACT_ARM_ODD, NULL,              TRUE  },   // past the cut limit: waits
   };
-  static const char *const ft8_msgs[] = { "OH3AD TF1A R-07", "OH3AD TF1A R-07", "CQ TF1A HP94" };
-  static const int    ft8_slots[] = { 1, 3, 5 };
-  static const double ft8_dt[]    = { 0.9 + 0.01 - 0.5, -0.5, 0.8 - 0.5 };
-  static const char *const ft8_never[] = { "OH3AD TF1A HP94", "OH3AD TF1A RR73", NULL };
-  run_tx_case("FT8 transmitter: late reply swapped in, late start, refusals", 0, 120.0,
+  static const char *const ft8_msgs[] = { "OH3AD TF1A R-07", "OH3AD TF1A RR73",
+                                          "CQ TF1A HP94", "CQ TF1A HP94" };
+  static const int    ft8_slots[] = { 1, 3, 5, 7 };
+  static const double ft8_dt[]    = { 0.9 + 0.01 - 0.5, 2.0 - 0.5, 0.8 - 0.5, 2.0 - 0.5 };
+  static const char *const ft8_never[] = { "OH3AD TF1A HP94", "OH3AD TF1A 73", NULL };
+  run_tx_case("FT8 transmitter: late reply swapped in, late and cut starts, refusals", 0, 150.0,
               ft8_acts, (int)G_N_ELEMENTS(ft8_acts), ft8_msgs, ft8_slots, ft8_dt,
               (int)G_N_ELEMENTS(ft8_msgs), ft8_never);
-  check(n_up == 3, "keyed up %d times: slots 1, 3 and 5, never slot 7 (armed 2.5 s in)", n_up);
+  check(n_up == 4, "keyed up %d times: slots 1, 3, 5 and 7, never slot 9 (armed 4.5 s in)", n_up);
 
-  // FT4: 7.5 s slots, a 1 s late window.
+  // FT4: 7.5 s slots, a 1 s late window, cut starts to 2 s.
   static const TX_ACT ft4_acts[] = {
     {  1.0, ACT_PREPARE, "OH3AD TF1A HP94", TRUE  },
     {  1.0, ACT_ARM_ODD, NULL,              TRUE  },
     {  8.1, ACT_REPLACE, "OH3AD TF1A R-07", TRUE  },
     { 13.0, ACT_ARM_ODD, NULL,              TRUE  },
-    { 23.8, ACT_REPLACE, "OH3AD TF1A RR73", FALSE },
+    { 24.6, ACT_REPLACE, "OH3AD TF1A RR73", FALSE },   // 2.1 s in: refused
+    { 39.0, ACT_ARM_ODD, NULL,              TRUE  },   // 1.5 s in: cut start
   };
-  static const char *const ft4_msgs[] = { "OH3AD TF1A R-07", "OH3AD TF1A R-07" };
-  static const int    ft4_slots[] = { 1, 3 };
-  static const double ft4_dt[]    = { 0.6 + 0.01 - 0.5, -0.5 };
+  static const char *const ft4_msgs[] = { "OH3AD TF1A R-07", "OH3AD TF1A R-07",
+                                          "OH3AD TF1A R-07" };
+  static const int    ft4_slots[] = { 1, 3, 5 };
+  static const double ft4_dt[]    = { 0.6 + 0.01 - 0.5, -0.5, 1.0 - 0.5 };
   static const char *const ft4_never[] = { "OH3AD TF1A HP94", "OH3AD TF1A RR73", NULL };
-  run_tx_case("FT4 transmitter: late reply swapped in, refusal past 1 s", 1, 37.5,
+  run_tx_case("FT4 transmitter: late reply swapped in, cut start, refusal past 2 s", 1, 52.5,
               ft4_acts, (int)G_N_ELEMENTS(ft4_acts), ft4_msgs, ft4_slots, ft4_dt,
               (int)G_N_ELEMENTS(ft4_msgs), ft4_never);
+  check(n_up == 3, "keyed up %d times: slots 1, 3 and 5", n_up);
 }
 
 // ---- WSJT-X UDP wire format ------------------------------------------------

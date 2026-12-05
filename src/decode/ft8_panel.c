@@ -344,7 +344,9 @@ static gboolean refresh(gpointer data) {
     gboolean ready = radio->station_call[0] && radio->station_grid[0];
     gtk_widget_set_sensitive(enable_btn, ready);
     gtk_widget_set_tooltip_text(enable_btn,
-        ready ? NULL : "Set your callsign and grid in Configure \342\206\222 FT8");
+        ready ? "Transmit the queued message each of our slots; with no QSO "
+                "under way it starts calling CQ"
+              : "Set your callsign and grid in Configure \342\206\222 FT8");
     gboolean en = ft8_qso_tx_enabled();
     g_signal_handlers_block_by_func(enable_btn, (gpointer)enable_toggled, NULL);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(enable_btn), en);

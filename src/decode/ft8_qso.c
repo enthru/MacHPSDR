@@ -678,6 +678,14 @@ const char *ft8_qso_dx_call(void) {
 }
 
 void ft8_qso_set_tx_enabled(gboolean en) {
+  // With nothing under way Enable Tx calls CQ, as WSJT-X does with Tx6 next.
+  // It used to set the flag and nothing else: the button went red, the status
+  // stayed "Idle" and nothing was ever sent — the panel has no other CQ button
+  // than picking Tx6 first.
+  if (en && state == ST_IDLE) {
+    ft8_qso_start_cq();          // sets tx_enabled itself, or says why it cannot
+    return;
+  }
   tx_enabled = en;
   if (!en) {
     ft8_tx_disarm();
