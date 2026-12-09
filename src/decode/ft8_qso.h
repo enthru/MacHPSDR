@@ -47,6 +47,10 @@ extern void ft8_qso_answer(const FT8_DECODE *d);
 // Abort any QSO/CQ, disarm TX, return to idle.
 extern void ft8_qso_halt(void);
 
+// Halt, then forget the DX station and its reports (WSJT-X "Clear DX"):
+// Tx1..Tx5 go blank, the next Enable Tx / Tx6 starts from scratch.
+extern void ft8_qso_clear(void);
+
 // TRUE while a QSO or CQ sequence is in progress.
 extern gboolean ft8_qso_active(void);
 

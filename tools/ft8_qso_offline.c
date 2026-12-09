@@ -405,6 +405,36 @@ static void case_not_digu(void) {
   m_tx_mode = DIGU;
 }
 
+// Clear DX: mid-QSO it stops Tx and empties Tx1..Tx5; Halt keeps the partner.
+static void case_clear(void) {
+  printf("\nClear DX: Tx stops, partner and Tx1..Tx5 forgotten; Halt keeps them\n");
+  reset_band();
+  FT8_DECODE *cq = hear(0, "CQ", "DX1AA", "KP20", -5.0f);
+  ft8_qso_answer(cq);
+  step();
+  our_slot(1);
+  char m[6][32];
+  ft8_qso_halt();
+  ft8_qso_messages(m);
+  check(!tx_enabled && strcmp(ft8_qso_dx_call(), "DX1AA") == 0 && m[0][0] != '\0',
+        "Halt: Tx off, DX1AA and Tx1 kept");
+  ft8_qso_answer(cq);
+  step();
+  ft8_qso_clear();
+  int q = ft8_qso_messages(m);
+  gboolean blank = TRUE;
+  for (int i = 0; i < 5; i++) if (m[i][0]) blank = FALSE;
+  check(!tx_enabled && !ft8_qso_active() && ft8_qso_dx_call()[0] == '\0',
+        "Clear: Tx off, idle, no DX");
+  check(blank && q == 0 && ft8_qso_next_tx()[0] == '\0', "Clear: Tx1..Tx5 blank, nothing queued");
+  int before = n_sent;
+  our_slot(3);
+  check(n_sent == before, "Clear: nothing goes out in the next slot");
+  ft8_qso_set_tx_enabled(TRUE);
+  ft8_qso_messages(m);
+  check(strcmp(ft8_qso_next_tx(), m[5]) == 0, "Enable Tx after Clear calls CQ");
+}
+
 int main(int argc, char **argv) {
   (void)argc; (void)argv;
   // A scratch HOME: the engine reads and appends ~/.local/share/machpsdr/ft8_log.adi.
@@ -435,6 +465,7 @@ int main(int argc, char **argv) {
   case_manual();
   case_no_reply();
   case_not_digu();
+  case_clear();
 
   g_unlink(log_path);
   g_rmdir(dir);

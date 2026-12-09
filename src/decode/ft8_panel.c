@@ -120,6 +120,7 @@ static void cq_dir_changed(GtkEditable *cb, gpointer data) {
 
 // ---- TX buttons ------------------------------------------------------------
 static void halt_clicked(GtkButton *b, gpointer data)  { ft8_qso_halt(); }
+static void clear_clicked(GtkButton *b, gpointer data) { ft8_qso_clear(); }
 
 static void tx_clicked(GtkButton *b, gpointer data) {
   ft8_qso_select_tx(GPOINTER_TO_INT(data));   // 1..6
@@ -505,6 +506,12 @@ GtkWidget *ft8_panel_create(void) {
   GtkWidget *halt = gtk_button_new_with_label("Halt Tx");
   g_signal_connect(halt, "clicked", G_CALLBACK(halt_clicked), NULL);
   gtk_box_append(GTK_BOX(ctl),halt);
+  GtkWidget *clear = gtk_button_new_with_label("Clear DX");
+  gtk_widget_set_tooltip_text(clear,
+    "Stop transmitting and forget the DX station: Tx1–Tx5 go blank and the "
+    "QSO sequence starts over (Halt Tx keeps the station so you can resume)");
+  g_signal_connect(clear, "clicked", G_CALLBACK(clear_clicked), NULL);
+  gtk_box_append(GTK_BOX(ctl),clear);
   dx_label = gtk_label_new("DX: —");
   gtk_box_append(GTK_BOX(ctl),dx_label);
   gtk_box_append(GTK_BOX(box),ctl);

@@ -661,6 +661,13 @@ void ft8_qso_halt(void) {
   go_idle("Idle");
 }
 
+// Halt keeps the partner (Tx1..Tx5 stay filled, so the QSO can be resumed by
+// picking a message); Clear forgets it too, as WSJT-X's "Clear DX" does.
+void ft8_qso_clear(void) {
+  go_idle("Idle");
+  set_dx("", "");
+}
+
 gboolean ft8_qso_active(void) {
   return state != ST_IDLE;
 }
