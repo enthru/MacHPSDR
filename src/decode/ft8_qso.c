@@ -38,6 +38,7 @@
 #include "ft8_decoder.h"
 #include "ft8_encoder.h"
 #include "ft8_qso.h"
+#include "qo100.h"
 #include "ft8_udp.h"
 #include "ft8_dxcc.h"
 
@@ -89,8 +90,10 @@ static guint  poll_id = 0;
 static time_t tx_enabled_since = 0;    // when Tx was last enabled or progressed
 static gboolean prev_txen = FALSE;      // tx_enabled on the previous poll
 
-// Map a dial frequency (Hz) to an amateur band in metres (0 = unknown).  Used
-// both to stamp the log's BAND field and to key per-band worked tracking.
+// Map a frequency (Hz) to an amateur band code (0 = unknown): metres for HF-VHF,
+// MINUS centimetres above that (-70 = 70cm, -13 = 13cm, -3 = 3cm), so the code
+// round-trips through ADIF's BAND spelling ("20m", "13cm") without the two
+// scales colliding.  Used to stamp BAND and to key per-band worked tracking.
 static int band_from_hz(long long hz) {
   double m = (double)hz / 1.0e6;
   if (m >= 1.8   && m < 2.0)    return 160;
@@ -106,7 +109,45 @@ static int band_from_hz(long long hz) {
   if (m >= 50.0  && m < 54.0)   return 6;
   if (m >= 70.0  && m < 71.0)   return 4;
   if (m >= 144.0 && m < 148.0)  return 2;
+  if (m >= 420.0 && m < 450.0)  return -70;
+  if (m >= 1240.0 && m < 1300.0) return -23;
+  if (m >= 2300.0 && m < 2450.0) return -13;
+  if (m >= 10000.0 && m < 10500.0) return -3;
   return 0;
+}
+
+// ADIF spelling of a band code; "" for 0.
+static void band_name(int band, char *out, int outsz) {
+  if (band > 0)      snprintf(out, (size_t)outsz, "%dm", band);
+  else if (band < 0) snprintf(out, (size_t)outsz, "%dcm", -band);
+  else if (outsz > 0) out[0] = '\0';
+}
+
+// The inverse, for a BAND field read back from the log ("20M", "13cm").
+static int band_parse(const char *s) {
+  int n = atoi(s);
+  if (n <= 0) return 0;
+  while (*s >= '0' && *s <= '9') s++;
+  return g_ascii_strncasecmp(s, "cm", 2) == 0 ? -n : n;
+}
+
+// A QO-100 contact is logged at its UPLINK (that is the band LoTW and every
+// logger file a satellite QSO under: 13cm), with the downlink the receiver
+// listened to as the RX side.  The transponder is a constant translation, so
+// the uplink is the downlink minus QO100_TP_OFFSET.  The bounds are repeated
+// from qo100.c so this file (and the harness that #includes it) needs nothing
+// linked.  Returns 0 off the satellite.
+static long long qo100_uplink_of(long long downlink_hz) {
+  if ((downlink_hz >= QO100_NB_DOWN_LOW && downlink_hz <= QO100_NB_DOWN_HIGH) ||
+      (downlink_hz >= QO100_WB_DOWN_LOW && downlink_hz <= QO100_WB_DOWN_HIGH))
+    return downlink_hz - QO100_TP_OFFSET;
+  return 0;
+}
+
+// The frequency a contact is logged at, from the frequency listened to.
+long long ft8_qso_log_hz(long long rx_hz) {
+  long long up = qo100_uplink_of(rx_hz);
+  return up > 0 ? up : rx_hz;
 }
 
 // Fetch one "<FIELD:len>value" from an ADIF line into out; FALSE if absent.
@@ -152,7 +193,7 @@ static void worked_add(const char *call, int band) {
   int ent = ft8_dxcc_entity(up);
   if (ent >= 0) {
     if (worked_dxcc) g_hash_table_add(worked_dxcc, GINT_TO_POINTER(ent));
-    if (band > 0 && worked_dxcc_band)
+    if (band != 0 && worked_dxcc_band)
       g_hash_table_add(worked_dxcc_band, GINT_TO_POINTER(band * 1000 + ent));
   }
 }
@@ -164,7 +205,7 @@ static void worked_parse_line(const char *line) {
   if (!adif_get(line, "CALL", call, sizeof(call))) return;
   int band = 0;
   char buf[16];
-  if (adif_get(line, "BAND", buf, sizeof(buf))) band = atoi(buf);        // "20M" -> 20
+  if (adif_get(line, "BAND", buf, sizeof(buf))) band = band_parse(buf);  // "20M" -> 20
   else if (adif_get(line, "FREQ", buf, sizeof(buf)))
     band = band_from_hz((long long)(g_ascii_strtod(buf, NULL) * 1.0e6));   // ADIF is ASCII
   worked_add(call, band);
@@ -206,8 +247,8 @@ gboolean ft8_qso_new_dxcc(const char *call) {
 // out-of-band dial.
 gboolean ft8_qso_new_dxcc_band(const char *call, long long dial_hz) {
   if (!worked_dxcc_band || !call || !call[0]) return FALSE;
-  int band = band_from_hz(dial_hz);
-  if (band <= 0) return FALSE;
+  int band = band_from_hz(ft8_qso_log_hz(dial_hz));
+  if (band == 0) return FALSE;
   int ent = ft8_dxcc_entity(call);
   if (ent < 0) return FALSE;
   return !g_hash_table_contains(worked_dxcc_band, GINT_TO_POINTER(band * 1000 + ent));
@@ -313,29 +354,33 @@ static void log_qso(void) {
   struct tm tmv, tmo;
   gmtime_r(&t0, &tmv);
   gmtime_r(&now, &tmo);
-  char date[9], tm_on[7], tm_off[7], rs[8] = "", rr[8] = "", freq[16];
+  char date[9], tm_on[7], tm_off[7], rs[8] = "", rr[8] = "";
   snprintf(date, sizeof(date), "%04d%02d%02d", tmv.tm_year+1900, tmv.tm_mon+1, tmv.tm_mday);
   snprintf(tm_on, sizeof(tm_on), "%02d%02d%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
   snprintf(tm_off, sizeof(tm_off), "%02d%02d%02d", tmo.tm_hour, tmo.tm_min, tmo.tm_sec);
   if (sent_ok) snprintf(rs, sizeof(rs), "%+03d", sent_report);
   if (recv_ok) snprintf(rr, sizeof(rr), "%+03d", recv_report);
-  double mhz = 0.0;
   long long dial = 0;
   if (radio && radio->active_receiver) {
     // Where the receiver LISTENS: under ctun/freetune the dial is the span
     // centre, up to half a span away from the signal (or on another band).
     dial = receiver_tuned_frequency(radio->active_receiver);
-    mhz = (double)(dial + radio->ft8_tx_offset) / 1.0e6;
   }
+  long long rx_hz = dial > 0 ? dial + (radio ? radio->ft8_tx_offset : 0) : 0;
+  long long tx_hz = ft8_qso_log_hz(rx_hz);
+  gboolean sat = tx_hz != rx_hz;
   // ADIF is an ASCII interchange format read by other loggers: under a
   // comma-decimal locale "%.6f" wrote <FREQ:9>14,074000, which is a malformed
   // field everywhere it is sent (the log file, and the WSJT-X UDP message).
-  g_ascii_formatd(freq, sizeof(freq), "%.6f", mhz);
-  int band = band_from_hz(dial);
-  char bandstr[8];
-  snprintf(bandstr, sizeof(bandstr), "%dm", band);
+  char freq[24], freq_rx[24];
+  g_ascii_formatd(freq, sizeof(freq), "%.6f", (double)tx_hz / 1.0e6);
+  g_ascii_formatd(freq_rx, sizeof(freq_rx), "%.6f", (double)rx_hz / 1.0e6);
+  int band = band_from_hz(tx_hz);
+  char bandstr[8], bandstr_rx[8];
+  band_name(band, bandstr, sizeof(bandstr));
+  band_name(band_from_hz(rx_hz), bandstr_rx, sizeof(bandstr_rx));
 
-  char rec[512], *p = rec;
+  char rec[640], *p = rec;
   adif_field(&p, "CALL", dx_call);
   if (dx_grid[0]) adif_field(&p, "GRIDSQUARE", dx_grid);
   adif_field(&p, "MODE", (radio && radio->ft8_proto) ? "FT4" : "FT8");
@@ -344,8 +389,14 @@ static void log_qso(void) {
   adif_field(&p, "QSO_DATE", date);
   adif_field(&p, "TIME_ON", tm_on);
   adif_field(&p, "TIME_OFF", tm_off);
-  if (band > 0) adif_field(&p, "BAND", bandstr);
-  if (mhz > 0.0) adif_field(&p, "FREQ", freq);
+  if (bandstr[0]) adif_field(&p, "BAND", bandstr);
+  if (tx_hz > 0) adif_field(&p, "FREQ", freq);
+  if (sat) {
+    if (bandstr_rx[0]) adif_field(&p, "BAND_RX", bandstr_rx);
+    adif_field(&p, "FREQ_RX", freq_rx);
+    adif_field(&p, "PROP_MODE", "SAT");
+    adif_field(&p, "SAT_NAME", "QO-100");
+  }
   p += sprintf(p, "<EOR>\n");
 
   char path[512];
@@ -356,14 +407,14 @@ static void log_qso(void) {
   WSJTX_QSO_INFO q = {
     .time_on = t0, .time_off = now,
     .dx_call = dx_call, .dx_grid = dx_grid,
-    .tx_hz = dial > 0 ? dial + (radio ? radio->ft8_tx_offset : 0) : 0,
+    .tx_hz = tx_hz,
     .mode = (radio && radio->ft8_proto) ? "FT4" : "FT8",
     .rst_sent = rs, .rst_rcvd = rr,
     .my_call = my_call, .my_grid = my_grid,
   };
   ft8_udp_log(&q, rec);
   worked_add(dx_call, band);
-  log_info("ft8-qso: logged %s on %dm\n", dx_call, band);
+  log_info("ft8-qso: logged %s on %s\n", dx_call, bandstr[0] ? bandstr : "?");
 }
 
 // ---- state control ---------------------------------------------------------

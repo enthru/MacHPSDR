@@ -92,6 +92,9 @@ extern gboolean ft8_qso_new_dxcc(const char *call);
 // TRUE if this call's DXCC entity has not been worked on the band containing
 // dial_hz (a "new one on this band").  FALSE for unknown calls / off-band dial.
 extern gboolean ft8_qso_new_dxcc_band(const char *call, long long dial_hz);
+// The frequency a contact at `rx_hz` is logged at: itself, except on a QO-100
+// downlink, where it is the matching UPLINK (the band a satellite QSO is filed under).
+extern long long ft8_qso_log_hz(long long rx_hz);
 
 // DXCC country name for a callsign (via cty.dat), or NULL if unresolved.
 extern const char *ft8_qso_country(const char *call);

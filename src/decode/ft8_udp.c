@@ -139,7 +139,10 @@ static int build_status(uint8_t *buf, size_t cap) {
   const char *mode = radio->decode_mode == DECODE_FT4 ? "FT4" : "FT8";
   WSJTX_STATUS_INFO s;
   memset(&s, 0, sizeof(s));
-  s.dial_hz = radio->active_receiver ? receiver_tuned_frequency(radio->active_receiver) : 0;
+  // On QO-100 the uplink, the band the QSO is filed under -- and a
+  // 10.4 GHz downlink overflowed RUMlogNG's 32-bit kHz field (4294967.3).
+  s.dial_hz = radio->active_receiver
+            ? ft8_qso_log_hz(receiver_tuned_frequency(radio->active_receiver)) : 0;
   s.mode = mode;
   s.tx_mode = mode;
   s.dx_call = ft8_qso_dx_call();

@@ -51,9 +51,11 @@ static void check(gboolean ok, const char *fmt, ...) {
 // ---- stubs for what ft8_qso.c reaches outside itself -----------------------
 static int m_tx_mode = DIGU;
 int transmitter_get_mode(TRANSMITTER *tx) { (void)tx; return m_tx_mode; }
-long long receiver_tuned_frequency(RECEIVER *rx) { (void)rx; return 14074000; }
+static long long m_dial = 14074000;
+long long receiver_tuned_frequency(RECEIVER *rx) { (void)rx; return m_dial; }
 static int udp_logged = 0;
-void ft8_udp_log(const WSJTX_QSO_INFO *q, const char *rec) { (void)q; (void)rec; udp_logged++; }
+static long long udp_tx_hz = 0;
+void ft8_udp_log(const WSJTX_QSO_INFO *q, const char *rec) { (void)rec; udp_tx_hz = q->tx_hz; udp_logged++; }
 int ft8_dxcc_entity(const char *call) { (void)call; return -1; }
 const char *ft8_dxcc_name(int ent) { (void)ent; return NULL; }
 
@@ -209,6 +211,40 @@ static void case_answer(void) {
   check(strstr(log, "<GRIDSQUARE:4>KP20") != NULL, "grid from the CQ logged");
   check(strstr(log, "<FREQ:9>14.075500") != NULL, "frequency is the listened dial + Tx offset");
   g_free(log);
+}
+
+// A QSO through QO-100: the receiver listens on the 10489 MHz downlink, but the
+// contact is filed under its 13cm UPLINK, with the downlink as the RX side.  It
+// went out as BAND absent and FREQ 10489.5 MHz, which a logger keeping kHz in 32
+// bits stored as 4294967.3.
+static void case_qo100(void) {
+  printf("\nQO-100: logged at the uplink (13cm), downlink as FREQ_RX/BAND_RX\n");
+  reset_band();
+  m_dial = 10489540000LL;
+  FT8_DECODE *cq = hear(0, "CQ", "DX1AA", "KP20", -5.0f);
+  ft8_qso_answer(cq);
+  step();
+  our_slot(1);
+  hear(2, "TF1A", "DX1AA", "-07", -3.2f);
+  our_slot(3);
+  hear(4, "TF1A", "DX1AA", "RR73", -3.0f);
+  our_slot(5);
+  m_dial = 14074000;
+  char *log = read_log();
+  printf("      %s", log);
+  check(strstr(log, "<BAND:4>13cm") != NULL, "BAND is the uplink's 13cm");
+  check(strstr(log, "<FREQ:11>2400.041500") != NULL, "FREQ is the uplink + Tx offset");
+  check(strstr(log, "<BAND_RX:3>3cm") != NULL, "BAND_RX is the downlink's 3cm");
+  check(strstr(log, "<FREQ_RX:12>10489.541500") != NULL, "FREQ_RX is the downlink + Tx offset");
+  check(strstr(log, "<PROP_MODE:3>SAT") && strstr(log, "<SAT_NAME:6>QO-100"), "satellite fields");
+  check(udp_tx_hz == 2400041500LL, "the network logger gets the uplink (%lld)", udp_tx_hz);
+  g_free(log);
+  // Reading the log back keys the contact under 13cm, the band the panel asks
+  // about while listening on the downlink (DXCC is stubbed, so check the parse).
+  check(band_parse("13cm") == -13 && band_parse("13CM") == -13 && band_parse("20M") == 20,
+        "BAND spellings parse back to their codes");
+  check(band_from_hz(ft8_qso_log_hz(10489540000LL)) == -13, "downlink maps to the 13cm key");
+  check(ft8_qso_log_hz(14074000) == 14074000, "HF is untouched");
 }
 
 // The RR73 is decoded only after our slot began, too late to replace the
@@ -456,6 +492,7 @@ int main(int argc, char **argv) {
   worked_load();
 
   case_answer();
+  case_qo100();
   case_late_rr73();
   case_early_rr73();
   case_cq();
