@@ -1148,6 +1148,10 @@ static const char css_body[]=
 "  .decode-panel button label {\n"
 "    color: inherit;\n"
 "    }\n"
+/* A link in a decode list (FT8's QRZ column) is the accent, not the platform's blue. */
+"  .decode-panel label link {\n"
+"    color: @ACCENT_A;\n"
+"    }\n"
 "  .decode-panel entry, .decode-panel spinbutton {\n"
 "    background-image: none;\n"
 "    background-color: @SURFACE;\n"

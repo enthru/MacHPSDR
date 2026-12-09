@@ -41,7 +41,8 @@
 // strikethrough worked-before, CQ message colour, new-DXCC row background) is
 // applied in the cell bind via Pango attributes + CSS classes; the colours are
 // the operator's (radio->ft8_col_*), loaded into one provider by ft8_load_css().
-enum { VCOL_UTC, VCOL_DB, VCOL_DT, VCOL_FREQ, VCOL_MSG };   // visible columns
+enum { VCOL_UTC, VCOL_DB, VCOL_DT, VCOL_FREQ, VCOL_MSG,
+       VCOL_COUNTRY, VCOL_QRZ };                            // visible columns
 
 #define MAX_ROWS 1000   // rolling band-activity cap
 
@@ -196,8 +197,11 @@ static void ft8_load_css(void) {
       " columnview.ft8-activity label.ft8-new-dxcc{background-color:%s;color:%s;}"
       " columnview.ft8-activity label.ft8-new-band{background-color:%s;color:%s;}"
       " columnview.ft8-activity label.ft8-new-dxcc.ft8-cq,"
-      " columnview.ft8-activity label.ft8-new-band.ft8-cq{color:%s;}",
-      cq, dxcc, text, band, text, hlcq);
+      " columnview.ft8-activity label.ft8-new-band.ft8-cq{color:%s;}"
+      // The QRZ link keeps css.c's palette colour, except on a highlight.
+      " columnview.ft8-activity label.ft8-new-dxcc link,"
+      " columnview.ft8-activity label.ft8-new-band link{color:%s;}",
+      cq, dxcc, text, band, text, hlcq, text);
   gtk_css_provider_load_from_string(ft8_css, css);
   g_free(css);
 }
@@ -226,8 +230,27 @@ static void ft8_bind(GtkSignalListItemFactory *f, GtkListItem *li, gpointer u) {
     case VCOL_DT:   text = it->dt ? it->dt : "";                      break;
     case VCOL_FREQ: snprintf(buf, sizeof buf, "%d", it->freq); text = buf; break;
     case VCOL_MSG:  text = it->msg ? it->msg : "";                    break;
+    case VCOL_COUNTRY: text = it->country ? it->country : "";         break;
+    case VCOL_QRZ:  break;   // markup, below
   }
-  gtk_label_set_text(GTK_LABEL(lbl), text);
+  if (vc == VCOL_QRZ) {
+    // The caller as a link to its QRZ.com page. A hashed call arrives as
+    // <CALL>; the brackets are not part of it. GtkLabel opens the link itself.
+    char call[24]; int j = 0;
+    for (const char *p = it->callde ? it->callde : ""; *p && j < (int)sizeof(call) - 1; p++)
+      if (*p != '<' && *p != '>') call[j++] = *p;
+    call[j] = '\0';
+    if (call[0]) {
+      char *esc = g_uri_escape_string(call, "/", FALSE);
+      char *mk = g_markup_printf_escaped("<a href=\"https://www.qrz.com/db/%s\">%s</a>", esc, call);
+      gtk_label_set_markup(GTK_LABEL(lbl), mk);
+      g_free(mk); g_free(esc);
+    } else {
+      gtk_label_set_text(GTK_LABEL(lbl), "");
+    }
+  } else {
+    gtk_label_set_text(GTK_LABEL(lbl), text);
+  }
 
   // Pango attributes: bold (to-me), strikethrough (worked-before).
   PangoAttrList *al = pango_attr_list_new();
@@ -461,6 +484,8 @@ GtkWidget *ft8_panel_create(void) {
   gtk_column_view_append_column(GTK_COLUMN_VIEW(view), ft8_col("DT",      VCOL_DT));
   gtk_column_view_append_column(GTK_COLUMN_VIEW(view), ft8_col("Hz",      VCOL_FREQ));
   gtk_column_view_append_column(GTK_COLUMN_VIEW(view), ft8_col("Message", VCOL_MSG));
+  gtk_column_view_append_column(GTK_COLUMN_VIEW(view), ft8_col("Country", VCOL_COUNTRY));
+  gtk_column_view_append_column(GTK_COLUMN_VIEW(view), ft8_col("QRZ",     VCOL_QRZ));
 
   GtkWidget *scroll = gtk_scrolled_window_new();
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
