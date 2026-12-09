@@ -1142,6 +1142,12 @@ static const char css_body[]=
 "    color: @BACKGROUND;\n"
 "    border-color: @ACCENT_A;\n"
 "    }\n"
+/* `.decode-panel label` above names a colour outright, so a button's label would
+   keep @OFF_WHITE on every fill -- dark text on the dark active-Tx highlight of a
+   light skin. A label inside a button takes the button's colour instead. */
+"  .decode-panel button label {\n"
+"    color: inherit;\n"
+"    }\n"
 "  .decode-panel entry, .decode-panel spinbutton {\n"
 "    background-image: none;\n"
 "    background-color: @SURFACE;\n"
