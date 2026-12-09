@@ -668,6 +668,16 @@ static const Translation translations[] = {
   {"APT support not built in", "Сборка без поддержки APT", "Збірка без підтримки APT", "Зборка без падтрымкі APT"},
   {"%s   %.0f dB   %ld frames   %ld ksym%s\n(Show HFDL for the message panel)", "%s   %.0f dB   %ld frames   %ld ksym%s\n(Откройте HFDL для панели сообщений)", "%s   %.0f dB   %ld frames   %ld ksym%s\n(Відкрийте HFDL для панелі повідомлень)", "%s   %.0f dB   %ld frames   %ld ksym%s\n(Адкрыйце HFDL для панэлі паведамленняў)"},
   {"%s   %.0f dB   %ld msg   %ld bad%s\n(Show ACARS for the message panel)", "%s   %.0f dB   %ld msg   %ld bad%s\n(Откройте ACARS для панели сообщений)", "%s   %.0f dB   %ld msg   %ld bad%s\n(Відкрийте ACARS для панелі повідомлень)", "%s   %.0f dB   %ld msg   %ld bad%s\n(Адкрыйце ACARS для панэлі паведамленняў)"},
+  {"Clear DX", "Сбросить DX", "Скинути DX", "Скінуць DX"},
+  {"Stop transmitting and forget the DX station: Tx1–Tx5 go blank and the QSO sequence starts over (Halt Tx keeps the station so you can resume)",
+   "Остановить передачу и забыть DX-станцию: Tx1–Tx5 очищаются, и QSO начинается заново (Остановить Tx сохраняет станцию, чтобы можно было продолжить)",
+   "Зупинити передачу й забути DX-станцію: Tx1–Tx5 очищуються, і QSO починається заново (Зупинити Tx зберігає станцію, щоб можна було продовжити)",
+   "Спыніць перадачу і забыць DX-станцыю: Tx1–Tx5 ачышчаюцца, і QSO пачынаецца нанова (Спыніць Tx захоўвае станцыю, каб можна было працягнуць)"},
+  {"Erase each slot", "Стирать каждый слот", "Стирати кожен слот", "Сціраць кожны слот"},
+  {"Erase the list every slot: when a new slot's first decodes arrive the previous slot's rows go, so the list shows only the latest slot",
+   "Стирать список каждый слот: когда приходят первые декоды нового слота, строки прошлого слота удаляются, и в списке остаётся только последний слот",
+   "Стирати список кожен слот: коли надходять перші декоди нового слоту, рядки попереднього слоту видаляються, і в списку лишається тільки останній слот",
+   "Сціраць спіс кожны слот: калі прыходзяць першыя дэкоды новага слота, радкі папярэдняга слота выдаляюцца, і ў спісе застаецца толькі апошні слот"},
 };
 
 static I18nLanguage active_language = I18N_EN;

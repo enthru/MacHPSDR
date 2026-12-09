@@ -21,6 +21,13 @@ int main(void) {
   if(strcmp(i18n_tr("Configure"),"Настройки")!=0) return 8;
   if(strcmp(i18n_tr("Calibrate TX"),"Калибровка TX")!=0) return 9;
   if(strcmp(i18n_tr("Hide FT8 Panel"),"Скрыть панель FT8")!=0) return 10;
+  /* FT8 panel controls, spelled exactly as ft8_panel.c builds them. */
+  if(strcmp(i18n_tr("Clear DX"),"Сбросить DX")!=0) return 53;
+  if(strcmp(i18n_tr("Erase each slot"),"Стирать каждый слот")!=0) return 54;
+  if(strncmp(i18n_tr("Stop transmitting and forget the DX station: Tx1–Tx5 go blank and the "
+    "QSO sequence starts over (Halt Tx keeps the station so you can resume)"),"Остановить",20)!=0) return 55;
+  if(strncmp(i18n_tr("Erase the list every slot: when a new slot's first decodes arrive the "
+    "previous slot's rows go, so the list shows only the latest slot"),"Стирать",14)!=0) return 56;
   if(strcmp(i18n_tr("Open the settings window"),"Открыть окно настроек")!=0) return 11;
   if(strcmp(i18n_tr("AGC attack:"),"Атака AGC:")!=0) return 12;
   if(strcmp(i18n_tr("TX MONITOR"),"МОНИТОР TX")!=0) return 16;
