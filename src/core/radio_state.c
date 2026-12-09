@@ -215,6 +215,8 @@ log_info("radio_save_state: %s\n",filename);
   setProperty("radio.ft8_tx_offset",value);
   sprintf(value,"%d",radio->ft8_tx_even);
   setProperty("radio.ft8_tx_even",value);
+  sprintf(value,"%d",radio->ft8_erase_each);
+  setProperty("radio.ft8_erase_each",value);
   setProperty("radio.ft8_cq_dir",radio->ft8_cq_dir);
   setProperty("radio.ft8_col_cq",radio->ft8_col_cq);
   setProperty("radio.ft8_col_new_dxcc",radio->ft8_col_new_dxcc);

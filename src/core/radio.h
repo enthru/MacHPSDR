@@ -136,6 +136,7 @@ typedef struct _radio {
   gint ft8_proto;          // digital protocol: 0 = FT8 (15 s slot), 1 = FT4 (7.5 s slot)
   gint ft8_tx_offset;      // FT8 audio TX offset (Hz)
   gboolean ft8_tx_even;    // TX in even (TRUE) vs odd (FALSE) UTC slot
+  gboolean ft8_erase_each; // FT8 panel: the decode list holds only the latest slot
   char ft8_cq_dir[8];      // directed-CQ modifier ("" = plain CQ; "DX"/"EU"/... or nnn)
   // FT8 decode-list colours, "#rrggbb" (defaults FT8_COL_*_DEFAULT in ft8_panel.h)
   char ft8_col_cq[8];       // CQ message text

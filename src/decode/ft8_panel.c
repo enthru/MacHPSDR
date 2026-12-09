@@ -144,6 +144,9 @@ static void cqonly_toggled(GtkCheckButton *t, gpointer data) {
   cq_only = gtk_check_button_get_active(t);
   if (cq_filter) gtk_filter_changed(cq_filter, GTK_FILTER_CHANGE_DIFFERENT);
 }
+static void erase_each_toggled(GtkCheckButton *t, gpointer data) {
+  radio->ft8_erase_each = gtk_check_button_get_active(t);
+}
 static void erase_clicked(GtkButton *b, gpointer data) {
   if (store) g_list_store_remove_all(store);
   // The decoder keeps the last non-empty slot's decodes until a NEW slot decodes
@@ -304,6 +307,10 @@ static gboolean refresh(gpointer data) {
   // took — appending on a change of utc alone would drop the late arrivals.
   int first = (strcmp(utc, disp_utc) == 0) ? disp_n : 0;
   if (n > first && utc[0]) {
+    // "Erase each slot": press Erase at the moment a NEW slot's first decodes
+    // arrive, not at the slot boundary -- the list then always shows the
+    // latest complete-so-far slot and never sits empty while it is decoded.
+    if (first == 0 && radio->ft8_erase_each) g_list_store_remove_all(store);
     snprintf(disp_utc, sizeof(disp_utc), "%s", utc);
     disp_n = n;
 
@@ -528,6 +535,13 @@ GtkWidget *ft8_panel_create(void) {
   GtkWidget *erase = gtk_button_new_with_label("Erase");
   g_signal_connect(erase, "clicked", G_CALLBACK(erase_clicked), NULL);
   gtk_box_append(GTK_BOX(ctl),erase);
+  GtkWidget *erase_each = gtk_check_button_new_with_label("Erase each slot");
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(erase_each), radio->ft8_erase_each);
+  gtk_widget_set_tooltip_text(erase_each,
+    "Erase the list every slot: when a new slot's first decodes arrive the "
+    "previous slot's rows go, so the list shows only the latest slot");
+  g_signal_connect(erase_each, "toggled", G_CALLBACK(erase_each_toggled), NULL);
+  gtk_box_append(GTK_BOX(ctl),erase_each);
   GtkWidget *halt = gtk_button_new_with_label("Halt Tx");
   g_signal_connect(halt, "clicked", G_CALLBACK(halt_clicked), NULL);
   gtk_box_append(GTK_BOX(ctl),halt);

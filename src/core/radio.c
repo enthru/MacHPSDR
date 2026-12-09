@@ -2063,6 +2063,8 @@ void add_receivers(RADIO *r) {
   }
   value=getProperty("radio.ft8_tx_even");
   if(value!=NULL) r->ft8_tx_even=atoi(value);
+  value=getProperty("radio.ft8_erase_each");
+  if(value!=NULL) r->ft8_erase_each=atoi(value)!=0;
   value=getProperty("radio.ft8_cq_dir");
   if(value!=NULL) { strncpy(r->ft8_cq_dir,value,sizeof(r->ft8_cq_dir)-1); r->ft8_cq_dir[sizeof(r->ft8_cq_dir)-1]='\0'; }
 #ifdef FT8
@@ -4128,6 +4130,7 @@ log_info("create_radio for %s %d\n",d->name,d->device);
   r->decode_sel = NULL;
   r->ft8_tx_offset = 1500;
   r->ft8_tx_even = TRUE;
+  r->ft8_erase_each = FALSE;
   r->ft8_cq_dir[0] = '\0';     // plain CQ by default
 #ifdef FT8
   ft8_color_set(r->ft8_col_cq, NULL, FT8_COL_CQ_DEFAULT);
