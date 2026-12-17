@@ -675,6 +675,76 @@ static void read_callback(struct SoundIoInStream *instream, int frame_count_min,
 
 static void soundio_build_device_lists(void);
 
+// libsoundio's default on_backend_disconnect is soundio_panic() -> abort().  On
+// CoreAudio it fires from soundio_flush_events() whenever a device rescan fails,
+// and a rescan fails when a device vanishes WHILE it is being enumerated --
+// exactly what Bluetooth headphones do as they power off.  That abort was
+// MacHPSDR crashing at the moment the headphones were switched off (the stream
+// error_callback above covers the stream, not the backend).  A disconnected
+// backend is dead for good, so the cure is a new SoundIo instance: the callback
+// only flags it (it may run inside any soundio_flush_events caller) and the
+// rebuild happens later on the GTK main thread.  Every flush_events caller checks
+// soundio_backend_ok() afterwards and stops touching the dead instance.
+static gint soundio_backend_lost=0;
+
+static gboolean soundio_backend_ok(void) {
+  return soundio!=NULL && !g_atomic_int_get(&soundio_backend_lost);
+}
+
+static gboolean backend_reconnect_cb(gpointer data) {
+  if(radio==NULL || radio->which_audio!=USE_SOUNDIO) {
+    g_atomic_int_set(&soundio_backend_lost,0);
+    return G_SOURCE_REMOVE;
+  }
+  log_info("audio: rebuilding the sound backend after it disconnected\n");
+  // Close every stream bound to the dead instance.  local_audio / the mic
+  // request are left as they are: they are what we restore below.
+  gboolean mic_was_open=radio->input_stream!=NULL;
+  if(radio->input_stream!=NULL) audio_close_input(radio);
+  for(int i=0;i<MAX_RECEIVERS;i++) {
+    RECEIVER *rx=radio->receiver[i];
+    if(rx!=NULL && rx->output_stream!=NULL) audio_close_output(rx);
+  }
+  g_atomic_int_set(&soundio_backend_lost,0);
+  create_audio(radio->which_audio_backend,
+               audio_get_backend_name(radio->which_audio_backend));
+  if(g_atomic_int_get(&soundio_backend_lost))
+    return G_SOURCE_REMOVE;   // the new instance dropped too; its callback re-armed us
+  if(soundio==NULL) {
+    // Could not connect at all (CoreAudio still settling): try again shortly.
+    log_info("audio: sound backend not back yet; retrying\n");
+    g_atomic_int_set(&soundio_backend_lost,1);
+    g_timeout_add(2000,backend_reconnect_cb,NULL);
+    return G_SOURCE_REMOVE;
+  }
+  if(radio_headless) return G_SOURCE_REMOVE;
+  for(int i=0;i<MAX_RECEIVERS;i++) {
+    RECEIVER *rx=radio->receiver[i];
+    if(rx!=NULL && rx->local_audio && audio_open_output(rx)<0)
+      log_info("audio: RX%d output re-open failed; monitor will retry\n",rx->channel);
+  }
+  if(mic_was_open && audio_open_input(radio)<0)
+    log_info("audio: microphone re-open failed; next TX will retry\n");
+  return G_SOURCE_REMOVE;
+}
+
+// Runs inside soundio_flush_events() on whatever thread called it.
+static void backend_disconnect_cb(struct SoundIo *s,int err) {
+  log_error("audio: sound backend disconnected: %s\n",soundio_strerror(err));
+  // Half a second lets CoreAudio finish removing the device before we rescan.
+  if(g_atomic_int_compare_and_exchange(&soundio_backend_lost,0,1))
+    g_timeout_add(500,backend_reconnect_cb,NULL);
+}
+
+static int audio_drop_test_left=0;
+static gboolean audio_drop_test_cb(gpointer data) {
+  if(soundio!=NULL) {
+    log_info("audio: MACHPSDR_AUDIO_DROP_TEST: simulating a backend disconnect\n");
+    backend_disconnect_cb(soundio,SoundIoErrorSystemResources);
+  }
+  return --audio_drop_test_left>0 ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
 // Recovery after an output device dies under us (headphones unplugged, USB DAC
 // pulled).  Runs on the GTK main thread, scheduled from output_error_callback.
 // Re-scanning the device list first is what makes a *pinned* device that is now
@@ -694,6 +764,7 @@ static gboolean output_error_recover_idle(gpointer data) {
   log_info("audio: RX%d output device lost; re-opening on an available device\n",
            rx->channel);
   soundio_build_device_lists();     // a gone device must drop off the list
+  if(!soundio_backend_ok()) return G_SOURCE_REMOVE;  // backend_reconnect_cb has it
   audio_close_output(rx);
   if(audio_open_output(rx)<0)
     log_info("audio: RX%d output re-open failed; monitor will retry\n",rx->channel);
@@ -724,6 +795,7 @@ static gboolean input_error_recover_idle(gpointer data) {
   if(r->input_stream==NULL) return G_SOURCE_REMOVE;   // already closed
   log_info("audio: microphone device lost; re-opening\n");
   soundio_build_device_lists();
+  if(!soundio_backend_ok()) return G_SOURCE_REMOVE;  // backend_reconnect_cb has it
   gboolean want=r->local_microphone;
   audio_close_input(r);
   if(want && audio_open_input(r)<0)
@@ -760,7 +832,7 @@ int audio_open_output(RECEIVER *rx) {
   switch(radio->which_audio) {
     case USE_SOUNDIO: {
 log_info("audio_open_output: SOUNDIO: %s\n",rx->audio_name);
-      if(soundio==NULL) {
+      if(!soundio_backend_ok()) {
         log_info("audio_open_output: no soundio backend connected\n");
         return -1;
       }
@@ -789,6 +861,10 @@ log_info("audio_open_output: SOUNDIO: %s\n",rx->audio_name);
       // Bluetooth headphones macOS just made the default) is picked up.
       if(rx->output_index==-1) {
         soundio_flush_events(soundio);
+        if(!soundio_backend_ok()) {
+          g_mutex_unlock(&rx->local_audio_mutex);
+          return -1;
+        }
         int def=soundio_default_output_device_index(soundio);
         if(def>=0) {
           log_info("audio_open_output: '%s' -> using current default output device\n",
@@ -1051,7 +1127,7 @@ int audio_open_input(RADIO *r) {
   log_info("%s\n",__FUNCTION__);
   switch(radio->which_audio) {
     case USE_SOUNDIO: {
-      if(soundio==NULL) {
+      if(!soundio_backend_ok()) {
         log_info("audio_open_input: no soundio backend connected\n");
         return -1;
       }
@@ -1079,6 +1155,7 @@ int audio_open_input(RADIO *r) {
       // a device connected after launch is picked up.
       if(input_index==-1) {
         soundio_flush_events(soundio);
+        if(!soundio_backend_ok()) return -1;
         int def=soundio_default_input_device_index(soundio);
         if(def>=0) {
           log_info("audio_open_input: '%s' -> using current default input device\n",r->microphone_name);
@@ -2241,7 +2318,7 @@ static guint default_output_monitor_id=0;
 // to follow the default (used to decide whether the fallback timer keeps
 // ticking).
 static gboolean default_output_apply(void) {
-  if(radio==NULL || radio->which_audio!=USE_SOUNDIO || soundio==NULL)
+  if(radio==NULL || radio->which_audio!=USE_SOUNDIO || !soundio_backend_ok())
     return FALSE;
   // --headless opens no output at all, so a receiver with local_audio set and
   // no stream is the intended state there, not a failed re-open to recover --
@@ -2262,6 +2339,7 @@ static gboolean default_output_apply(void) {
 
   // Apply whatever device change CoreAudio has already signalled.
   soundio_flush_events(soundio);
+  if(!soundio_backend_ok()) return FALSE;   // backend_reconnect_cb rebuilds it
   int def=soundio_default_output_device_index(soundio);
   if(def<0) return TRUE;
   struct SoundIoDevice *ddev=soundio_get_output_device(soundio,def);
@@ -2343,12 +2421,13 @@ static gboolean mic_follows_system_default(RADIO *r) {
 // failed re-open just leaves the mic closed until the next TX re-opens it — no
 // "permanently muted" hazard, so no recovery loop is needed here.
 static gboolean default_input_apply(void) {
-  if(radio==NULL || radio->which_audio!=USE_SOUNDIO || soundio==NULL)
+  if(radio==NULL || radio->which_audio!=USE_SOUNDIO || !soundio_backend_ok())
     return FALSE;
   RADIO *r=radio;
   if(r->input_stream==NULL || !mic_follows_system_default(r)) return FALSE;
 
   soundio_flush_events(soundio);
+  if(!soundio_backend_ok()) return FALSE;   // backend_reconnect_cb rebuilds it
   int def=soundio_default_input_device_index(soundio);
   if(def<0) return TRUE;
   struct SoundIoDevice *ddev=soundio_get_input_device(soundio,def);
@@ -2494,6 +2573,19 @@ void create_audio(int backend_index,const char *backend) {
       if(!soundio) {
         log_info("create_audio: soundio_create failed\n");
         return;
+      }
+      // Replace libsoundio's abort()ing default (see backend_disconnect_cb).
+      soundio->on_backend_disconnect=backend_disconnect_cb;
+      // MACHPSDR_AUDIO_DROP_TEST=<n>: n simulated backend disconnects, 3 s
+      // apart, through the very callback libsoundio calls.  Armed once.
+      {
+        static gboolean drop_test_armed=FALSE;
+        const char *e=getenv("MACHPSDR_AUDIO_DROP_TEST");
+        if(!drop_test_armed && e!=NULL && atoi(e)>0) {
+          drop_test_armed=TRUE;
+          audio_drop_test_left=atoi(e);
+          g_timeout_add(3000,audio_drop_test_cb,NULL);
+        }
       }
       // Resolve the requested backend, but NEVER use the Dummy backend: it
       // enumerates a fake "Dummy Output Device" and silently discards all audio
