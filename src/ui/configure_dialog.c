@@ -59,6 +59,7 @@
 #include "recorder.h"
 #ifdef FT8
 #include "ft8_dialog.h"
+#include "ft8_log_dialog.h"
 #endif
 #include "keybind_dialog.h"
 #include "cluster_dialog.h"
@@ -550,6 +551,7 @@ GtkWidget *create_configure_dialog(RADIO *radio,int tab) {
 
 #ifdef FT8
   add_page(create_ft8_dialog(radio),"FT8");
+  add_page(create_ft8_log_dialog(radio),"QSO Log");
 #endif
 
   add_page(merge_pages(3,create_cluster_dialog(radio),

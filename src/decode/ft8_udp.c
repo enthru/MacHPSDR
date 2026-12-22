@@ -204,9 +204,9 @@ void ft8_udp_shutdown(void) {
   udp_drop_socket();
 }
 
-void ft8_udp_log(const WSJTX_QSO_INFO *qso, const char *adif_record) {
-  if (radio == NULL || !radio->ft8_log_udp) return;
-  if (qso == NULL || adif_record == NULL || adif_record[0] == '\0') return;
+// The pair WSJT-X sends for one QSO.  TRUE if either datagram left.
+static gboolean send_qso(const WSJTX_QSO_INFO *qso, const char *adif_record) {
+  if (qso == NULL || adif_record == NULL || adif_record[0] == '\0') return FALSE;
 
   // WSJT-X sends both: QSO Logged with the fields, then the ADIF record. Loggers
   // built for WSJT-X expect the pair and log once; some read only one of them.
@@ -223,4 +223,33 @@ void ft8_udp_log(const WSJTX_QSO_INFO *qso, const char *adif_record) {
 
   if (ok5 || ok12)
     log_info("ft8-udp: logged QSO with %s to %s:%d\n", qso->dx_call, udp_host, udp_port);
+  return ok5 || ok12;
+}
+
+void ft8_udp_log(const WSJTX_QSO_INFO *qso, const char *adif_record) {
+  if (radio == NULL || !radio->ft8_log_udp) return;
+  send_qso(qso, adif_record);
+}
+
+gboolean ft8_udp_resend(const WSJTX_QSO_INFO *qso, const char *adif_record) {
+  if (radio == NULL || !udp_ready()) return FALSE;
+  // An explicit resend works with "Send QSOs over the network" off too, so a
+  // logger that has not heard from us yet gets the Heartbeat that names the
+  // client first (the tick says Close and drops the socket a second later).
+  if (!announced) {
+    uint8_t buf[256];
+    if (udp_send(buf, wsjtx_heartbeat(buf, sizeof(buf), UDP_ID, version, build_version), "heartbeat")) {
+      announced = TRUE;
+      last_heartbeat = g_get_monotonic_time();
+    }
+  }
+  return send_qso(qso, adif_record);
+}
+
+const char *ft8_udp_destination(void) {
+  static char dest[96];
+  if (radio == NULL || radio->ft8_log_udp_host[0] == '\0' || radio->ft8_log_udp_port <= 0)
+    return NULL;
+  snprintf(dest, sizeof(dest), "%s:%d", radio->ft8_log_udp_host, radio->ft8_log_udp_port);
+  return dest;
 }

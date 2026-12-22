@@ -30,6 +30,7 @@
 #ifndef _FT8_UDP_H
 #define _FT8_UDP_H
 
+#include <glib.h>
 #include "wsjtx_wire.h"
 
 // Start the 1 s tick that sends Heartbeat/Status while radio->ft8_log_udp is on.
@@ -41,5 +42,13 @@ extern void ft8_udp_shutdown(void);
 // Send one completed QSO: its fields, and the ADIF record (a single
 // "<CALL:..>...<EOR>" line, as written to ft8_log.adi).  GTK thread only.
 extern void ft8_udp_log(const WSJTX_QSO_INFO *qso, const char *adif_record);
+
+// Send one QSO again on the operator's request (Configure -> QSO Log), to the
+// configured host:port whether or not live logging is switched on.  TRUE if it
+// left.  GTK thread only.
+extern gboolean ft8_udp_resend(const WSJTX_QSO_INFO *qso, const char *adif_record);
+
+// "host:port" the QSOs go to, or NULL when none is set.  A static buffer.
+extern const char *ft8_udp_destination(void);
 
 #endif

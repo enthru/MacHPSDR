@@ -28,6 +28,9 @@ int main(void) {
     "QSO sequence starts over (Halt Tx keeps the station so you can resume)"),"Остановить",20)!=0) return 55;
   if(strncmp(i18n_tr("Erase the list every slot: when a new slot's first decodes arrive the "
     "previous slot's rows go, so the list shows only the latest slot"),"Стирать",14)!=0) return 56;
+  /* Configure -> QSO Log, spelled as ft8_log_dialog.c builds it. */
+  if(strcmp(i18n_tr("QSO Log"),"Журнал QSO")!=0) return 57;
+  if(strcmp(i18n_tr("Resend selected (%d)"),"Отправить повторно (%d)")!=0) return 58;
   if(strcmp(i18n_tr("Open the settings window"),"Открыть окно настроек")!=0) return 11;
   if(strcmp(i18n_tr("AGC attack:"),"Атака AGC:")!=0) return 12;
   if(strcmp(i18n_tr("TX MONITOR"),"МОНИТОР TX")!=0) return 16;

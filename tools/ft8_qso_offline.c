@@ -31,6 +31,7 @@
  */
 
 #include "ft8_qso.c"
+#include "ft8_logbook.h"
 
 #include <stdlib.h>
 #include <glib/gstdio.h>
@@ -55,7 +56,15 @@ static long long m_dial = 14074000;
 long long receiver_tuned_frequency(RECEIVER *rx) { (void)rx; return m_dial; }
 static int udp_logged = 0;
 static long long udp_tx_hz = 0;
-void ft8_udp_log(const WSJTX_QSO_INFO *q, const char *rec) { (void)rec; udp_tx_hz = q->tx_hz; udp_logged++; }
+// What the live send put on the wire, so a resend from the log can be held to it.
+static uint8_t udp_msg[1400];
+static int udp_msg_len = 0;
+static char udp_rec[640];
+void ft8_udp_log(const WSJTX_QSO_INFO *q, const char *rec) {
+  udp_tx_hz = q->tx_hz; udp_logged++;
+  udp_msg_len = wsjtx_qso_logged(udp_msg, sizeof(udp_msg), "MacHPSDR", q);
+  g_strlcpy(udp_rec, rec, sizeof(udp_rec));
+}
 int ft8_dxcc_entity(const char *call) { (void)call; return -1; }
 const char *ft8_dxcc_name(int ent) { (void)ent; return NULL; }
 
@@ -471,6 +480,92 @@ static void case_clear(void) {
   check(strcmp(ft8_qso_next_tx(), m[5]) == 0, "Enable Tx after Clear calls CQ");
 }
 
+// Configure -> QSO Log resends a QSO from ft8_log.adi.  What it sends must be
+// what the live send sent, byte for byte -- the logger cannot tell them apart,
+// and a field the read-back lost would be a different QSO in the logger.
+static void resend_matches(const char *what) {
+  GPtrArray *a = ft8_logbook_load(log_path);
+  check(a->len > 0, "%s: the log reads back (%u records)", what, a->len);
+  if (a->len == 0) { g_ptr_array_unref(a); return; }
+  FT8_LOG_ENTRY *e = g_ptr_array_index(a, a->len - 1);
+  WSJTX_QSO_INFO q;
+  ft8_logbook_qso_info(e, radio->station_call, radio->station_grid, &q);
+  uint8_t buf[1400];
+  int n = wsjtx_qso_logged(buf, sizeof(buf), "MacHPSDR", &q);
+  check(n > 0 && n == udp_msg_len && memcmp(buf, udp_msg, (size_t)n) == 0,
+        "%s: the resent QSO Logged equals the live one (%d/%d bytes)", what, n, udp_msg_len);
+  char live[640];
+  g_strlcpy(live, udp_rec, sizeof(live));
+  g_strchomp(live);
+  check(strcmp(e->record, live) == 0, "%s: the resent ADIF record is the one logged", what);
+  g_ptr_array_unref(a);
+}
+
+static void case_resend(void) {
+  printf("\nQSO Log: a resend from the file reproduces the live send\n");
+  reset_band();
+  FT8_DECODE *cq = hear(0, "CQ", "DX1AA", "KP20", -5.0f);
+  ft8_qso_answer(cq);
+  step();
+  our_slot(1);
+  hear(2, "TF1A", "DX1AA", "-07", -3.0f);
+  our_slot(3);
+  hear(4, "TF1A", "DX1AA", "RR73", -3.0f);
+  our_slot(5);
+  resend_matches("HF");
+
+  reset_band();
+  m_dial = 10489540000LL;
+  cq = hear(0, "CQ", "DX2BB", "JO21", -5.0f);
+  ft8_qso_answer(cq);
+  step();
+  our_slot(1);
+  hear(2, "TF1A", "DX2BB", "-11", -3.0f);
+  our_slot(3);
+  hear(4, "TF1A", "DX2BB", "RR73", -3.0f);
+  our_slot(5);
+  m_dial = 14074000;
+  resend_matches("QO-100");
+}
+
+// A file the operator edited, or another program wrote, is a supported input.
+static void case_logbook_parse(void) {
+  printf("\nQSO Log: a foreign ADIF parses, a bad one does not overrun\n");
+  const char *doc =
+    "Exported by something\n<ADIF_VER:5>3.1.4 <PROGRAMID:4>Test <call:5>XX9XX <EOH>\n"
+    "<call:5>ab1cd <mode:4>MFSK <submode:3>FT4 <qso_date:8>20261221 <time_on:4>2359\n"
+    "<time_off:6>000130 <band:3>20m <freq:9>14.080000 <gridsquare:4>FN42 <eor>\n"
+    "<CALL:4>EF2G <QSO_DATE:8>20261399 <TIME_ON:6>120000 <EOR>\n"
+    "<MODE:3>FT8 <EOR>\n"
+    "<CALL:4>GH3I <FREQ:3>nan <QSO_DATE:8>20261222 <TIME_ON:6>101500 <EOR>\n"
+    "<CALL:200>JK4L";
+  GPtrArray *a = ft8_logbook_parse(doc);
+  check(a->len == 3, "three records: the header and the call-less one are not QSOs (%u)", a->len);
+  if (a->len == 3) {
+    FT8_LOG_ENTRY *e = g_ptr_array_index(a, 0);
+    check(strcmp(e->call, "AB1CD") == 0 && strcmp(e->band, "20M") == 0, "call and band upper-cased");
+    check(strcmp(e->mode, "FT4") == 0, "MFSK/FT4 lists as FT4 (%s)", e->mode);
+    check(e->freq_hz == 14080000LL && strcmp(e->grid, "FN42") == 0, "frequency and grid");
+    check(e->time_on == 1797897540 && e->time_off == e->time_on + 150,
+          "times in UTC; TIME_OFF past midnight is the next day (%lld, +%lld)",
+          (long long)e->time_on, (long long)(e->time_off - e->time_on));
+    FT8_LOG_ENTRY *bad = g_ptr_array_index(a, 1);
+    check(bad->time_on == 0, "an impossible date is undated, not normalised");
+    FT8_LOG_ENTRY *nan = g_ptr_array_index(a, 2);
+    check(nan->freq_hz == 0 && nan->time_on != 0, "FREQ \"nan\" is no frequency");
+    time_t now = nan->time_on + 1800;
+    check(ft8_logbook_in_window(nan, now, 3600) && !ft8_logbook_in_window(e, now, 3600),
+          "the last-hour window keeps only the recent QSO");
+    check(ft8_logbook_in_window(e, now, 7L * 24 * 3600), "the 7-day window keeps both");
+    check(!ft8_logbook_in_window(bad, now, 30L * 24 * 3600) && ft8_logbook_in_window(bad, now, 0),
+          "an undated QSO shows only under All time");
+  }
+  g_ptr_array_unref(a);
+  GPtrArray *none = ft8_logbook_load("/nonexistent/ft8_log.adi");
+  check(none->len == 0, "a missing file is an empty log");
+  g_ptr_array_unref(none);
+}
+
 int main(int argc, char **argv) {
   (void)argc; (void)argv;
   // A scratch HOME: the engine reads and appends ~/.local/share/machpsdr/ft8_log.adi.
@@ -493,6 +588,8 @@ int main(int argc, char **argv) {
 
   case_answer();
   case_qo100();
+  case_resend();
+  case_logbook_parse();
   case_late_rr73();
   case_early_rr73();
   case_cq();
