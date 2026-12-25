@@ -561,7 +561,7 @@ GtkWidget *ft8_panel_create(void) {
   gtk_entry_set_max_length(GTK_ENTRY(free_entry), 13);
   gtk_entry_set_placeholder_text(GTK_ENTRY(free_entry), "free text (≤13)");
   g_signal_connect(free_entry, "activate", G_CALLBACK(free_send), NULL);
-  gtk_box_append(GTK_BOX(frow),free_entry); gtk_widget_set_hexpand(free_entry,TRUE); gtk_widget_set_vexpand(free_entry,TRUE);
+  gtk_box_append(GTK_BOX(frow),free_entry); gtk_widget_set_hexpand(free_entry,TRUE);
   GtkWidget *freebtn = gtk_button_new_with_label("Send Free");
   g_signal_connect(freebtn, "clicked", G_CALLBACK(free_send), NULL);
   gtk_box_append(GTK_BOX(frow),freebtn);
