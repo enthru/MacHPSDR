@@ -18,6 +18,8 @@
 
 #include <gtk/gtk.h>
 #include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "receiver.h"
@@ -28,6 +30,7 @@
 #include "dac.h"
 #include "radio.h"
 #include "mode.h"
+#include "log.h"
 #include "ppm_cal.h"
 
 // Reference stations, ordered most-useful-first for a shortwave SDR.  The HF
@@ -86,10 +89,26 @@ void ppm_cal_tune_to_station(RADIO *r, int index) {
 //
 // The measurement works on the raw off-air I/Q (independent of the demod mode),
 // so it is unaffected by CW/SSB shift conventions.  The active RX is retuned so
-// the reference carrier lands at a fixed audio offset (PPM_MEAS_OFFSET) — well
-// clear of the DC-offset spike at 0 Hz — then a windowed FFT locates the carrier
-// bin, parabolic interpolation refines it to a fraction of a bin, and the result
-// is averaged over several frames to beat down ionospheric Doppler jitter.
+// the reference carrier lands at a fixed baseband offset (PPM_MEAS_OFFSET) —
+// well clear of the DC-offset spike at 0 Hz.  The stream is decimated to about
+// PPM_DEC_RATE by a CIC, so the resolution and the length of a run are the same
+// at a 192 kHz span and a 9.6 MHz one (undecimated, a 32768-point frame at
+// 9.6 MHz is 3.4 ms and a 293 Hz bin).  A windowed FFT locates the carrier bin,
+// parabolic interpolation refines it to a fraction of a bin, and the frames
+// that agree are averaged to beat down ionospheric Doppler jitter.
+//
+// A CARRIER IS ONLY BELIEVED WHERE IT CAN BE, AND ONLY IF THE FRAMES AGREE.
+// This used to take the strongest bin of the whole span against a "peak/mean ≥
+// 10" gate — and the largest of 32768 bins of pure noise is ln(32768) ≈ 10.4
+// times the mean, so noise passed every frame, the "carrier" was a random bin
+// up to fs/2 away, and the clamp wrote −500/+500 ppm.  Now:
+//   - the peak is searched only in the window a ppm value inside ±PPM_LIMIT can
+//     put the carrier in (±5 kHz at 10 MHz, ±30 Hz at 60 kHz);
+//   - it must stand PPM_MIN_SNR above the MEDIAN of the bins around it (the
+//     median is not dragged up by the carrier itself);
+//   - PPM_MIN_AGREE frames must find it AND land within PPM_AGREE_HZ of their
+//     median — noise, a fading voice, a wandering birdie: none agree.
+// Anything short of that writes nothing.
 //
 // Closed-loop correction, derived from the mixing model (commanded frequency C
 // is produced by the hardware at C·(1+e), e = fractional clock error):
@@ -104,15 +123,22 @@ void ppm_cal_tune_to_station(RADIO *r, int index) {
 // "the carrier sits above the LO" — is in.  Reading it as (I, Q) here would
 // mirror the baseband, putting the carrier at −PPM_MEAS_OFFSET where the search
 // window is not looking and inverting the residual, i.e. driving the loop the
-// wrong way.  Re-running the measurement shows the residual collapsing toward 0
-// when it is right.
+// wrong way.  tools/ppm_offline.c pins the sign.
 
-#define PPM_FFT_N        32768   // FFT size (power of two)
+#define PPM_FFT_N        32768   // FFT size (power of two), at the decimated rate
+#define PPM_DEC_RATE     48000   // target rate after the CIC (Hz)
+#define PPM_CIC_ORDER    5       // ~-100 dB alias rejection 5 kHz either side of a null
+#define PPM_CIC_SCALE    1048576.0  // 2^20: input to integer for the CIC
+#define PPM_CIC_CLAMP    4.0     // |input| bound, so D^5 * 2^22 fits in 63 bits
 #define PPM_MEAS_OFFSET   1500.0 // Hz the carrier is parked at, away from DC
-#define PPM_FRAMES        6      // frames averaged for the result
+#define PPM_FRAMES        6      // frames analysed for the result
+#define PPM_MIN_AGREE     4      // ...of which this many must find the same line
 #define PPM_SETTLE        1      // frames discarded after retune (PLL/AGC settle)
 #define PPM_DC_GUARD_HZ   300.0  // ignore |f| below this (I/Q DC-offset spike)
-#define PPM_MIN_SNR       10.0   // peak/mean power ratio required to trust a frame
+#define PPM_MIN_SNR       40.0   // peak / median bin power (~14 dB over the mean)
+#define PPM_NOISE_MIN_HZ  250.0  // the median is taken over at least ±this
+#define PPM_AGREE_HZ      1.5    // a frame further than this from the median disagrees
+#define PPM_LIMIT         500.0  // the ppm range the setting (and the search) spans
 
 static GMutex ppm_mtx;
 static volatile gint ppm_measuring;   // atomic fast-path flag for the tap
@@ -120,7 +146,10 @@ static volatile gint ppm_measuring;   // atomic fast-path flag for the tap
 static RECEIVER *meas_rx;
 static double    meas_base;           // carrier − lo_a (Hz), the ppm scaling base
 static double    meas_ppm0;           // ppm value when the run started
-static int       meas_fs;             // sample rate captured at start
+static double    meas_fs;             // decimated rate the FFT sees
+static int       meas_dec;            // CIC decimation factor
+static double    meas_gain;           // D^order * scale: CIC output back to units
+static double    win_lo, win_hi;      // where the carrier may be, baseband Hz
 static char      meas_label[80];      // station name, for the progress readout
 
 // RX state saved at start so the operator's radio can be put back afterwards.
@@ -129,13 +158,20 @@ static gboolean  saved_valid;
 static long long saved_freq_a, saved_ctun_freq;
 static int       saved_ctun, saved_mode, saved_filter;
 
+// CIC state: integer and modular on purpose — a double integrator loses its low
+// bits as it grows, an unsigned one wraps and the combs undo the wrap exactly.
+static uint64_t cic_int_i[PPM_CIC_ORDER], cic_int_q[PPM_CIC_ORDER];
+static uint64_t cic_comb_i[PPM_CIC_ORDER], cic_comb_q[PPM_CIC_ORDER];
+static int      cic_phase;
+
 static double fre[PPM_FFT_N];         // accumulation / FFT scratch (I in re, Q in im)
 static double fim[PPM_FFT_N];
+static double scratch[PPM_FFT_N];     // bin powers, sorted for the median
+static double frame_off[PPM_FRAMES];  // carrier offset each valid frame found
 static int    acc_n;
 static int    frames_done;
 static int    valid_frames;
 static int    settle_left;
-static double offset_sum;
 
 static gboolean have_result;
 static gboolean result_ok;
@@ -174,9 +210,14 @@ static void fft_radix2(double *re, double *im, int n) {
   }
 }
 
+static int cmp_double(const void *a, const void *b) {
+  double x=*(const double *)a, y=*(const double *)b;
+  return (x>y)-(x<y);
+}
+
 // Analyse one filled frame (destroys re/im). Returns the carrier's baseband
-// offset in Hz and whether a carrier was found (peak clears the SNR gate).
-static gboolean analyze_frame(double *re, double *im, int fs, double *off_hz) {
+// offset in Hz and whether a carrier was found in the search window.
+static gboolean analyze_frame(double *re, double *im, double fs, double *off_hz) {
   const int N=PPM_FFT_N;
   for(int i=0;i<N;i++) {
     double w=0.5-0.5*cos(2.0*M_PI*(double)i/(double)(N-1));  // Hann
@@ -184,50 +225,90 @@ static gboolean analyze_frame(double *re, double *im, int fs, double *off_hz) {
   }
   fft_radix2(re,im,N);
 
-  double guard_bins=PPM_DC_GUARD_HZ*(double)N/(double)fs;
-  double sum=0.0, peak=-1.0;
-  int pk=-1;
-  for(int m=0;m<N;m++) {
-    double p=re[m]*re[m]+im[m]*im[m];
-    sum+=p;
-    double sf=(m<=N/2)?(double)m:(double)(m-N);
-    if(fabs(sf)<guard_bins) continue;
-    if(p>peak) { peak=p; pk=m; }
-  }
-  if(pk<1 || pk>=N-1) { *off_hz=0.0; return FALSE; }
-  double mean=sum/(double)N;
-  if(mean<=0.0 || peak/mean<PPM_MIN_SNR) { *off_hz=0.0; return FALSE; }
+  const double bin_hz=fs/(double)N;
+  // Noise region: the search window, widened to at least ±PPM_NOISE_MIN_HZ
+  // about the expected offset so a narrow (LF) window still has bins to rank.
+  double nlo=win_lo, nhi=win_hi;
+  if(nlo>PPM_MEAS_OFFSET-PPM_NOISE_MIN_HZ) nlo=PPM_MEAS_OFFSET-PPM_NOISE_MIN_HZ;
+  if(nhi<PPM_MEAS_OFFSET+PPM_NOISE_MIN_HZ) nhi=PPM_MEAS_OFFSET+PPM_NOISE_MIN_HZ;
+  long b0=lround(nlo/bin_hz), b1=lround(nhi/bin_hz);
+  if(b0<-(N/2-2)) b0=-(N/2-2);
+  if(b1> (N/2-2)) b1= (N/2-2);
 
-  double y0=sqrt(re[pk-1]*re[pk-1]+im[pk-1]*im[pk-1]);
+  int nn=0, pk=-1;
+  double peak=-1.0;
+  for(long b=b0; b<=b1; b++) {
+    double f=(double)b*bin_hz;
+    if(fabs(f)<PPM_DC_GUARD_HZ) continue;
+    int m=(int)((b+N)%N);
+    double p=re[m]*re[m]+im[m]*im[m];
+    scratch[nn++]=p;
+    if(f>=win_lo && f<=win_hi && p>peak) { peak=p; pk=m; }
+  }
+  *off_hz=0.0;
+  if(pk<0 || nn<16) return FALSE;
+  qsort(scratch,(size_t)nn,sizeof(double),cmp_double);
+  double median=scratch[nn/2];
+  if(!(median>0.0) || peak/median<PPM_MIN_SNR) return FALSE;
+
+  int m0=(pk+N-1)%N, m2=(pk+1)%N;
+  double y0=sqrt(re[m0]*re[m0]+im[m0]*im[m0]);
   double y1=sqrt(peak);
-  double y2=sqrt(re[pk+1]*re[pk+1]+im[pk+1]*im[pk+1]);
+  double y2=sqrt(re[m2]*re[m2]+im[m2]*im[m2]);
   double denom=y0-2.0*y1+y2;
   double delta=(denom!=0.0)?0.5*(y0-y2)/denom:0.0;
   if(delta> 0.5) delta= 0.5;
   if(delta<-0.5) delta=-0.5;
   double pos=(double)pk+delta;
   double sf=(pos<=N/2)?pos:pos-(double)N;
-  *off_hz=sf*(double)fs/(double)N;
+  *off_hz=sf*bin_hz;
   return TRUE;
 }
 
-// Compute the averaged result and stop. Caller holds ppm_mtx.
+// Compute the result and stop. Caller holds ppm_mtx.
 static void finalize(void) {
-  double avg=(valid_frames>0)?offset_sum/(double)valid_frames:0.0;
-  double residual=avg-PPM_MEAS_OFFSET;
-  gboolean ok=(valid_frames>=(PPM_FRAMES+1)/2);   // majority of frames saw a carrier
+  gboolean ok=FALSE;
+  double residual=0.0, spread=0.0;
+  int agree=0;
+
+  if(valid_frames>=PPM_MIN_AGREE) {
+    double sorted[PPM_FRAMES];
+    memcpy(sorted,frame_off,sizeof(double)*(size_t)valid_frames);
+    qsort(sorted,(size_t)valid_frames,sizeof(double),cmp_double);
+    double med=sorted[valid_frames/2];
+    double tol=PPM_AGREE_HZ;
+    double bin_hz=meas_fs/(double)PPM_FFT_N;
+    if(tol<0.75*bin_hz) tol=0.75*bin_hz;
+    double sum=0.0;
+    for(int i=0;i<valid_frames;i++) {
+      double d=fabs(frame_off[i]-med);
+      if(d>spread) spread=d;
+      if(d<=tol) { sum+=frame_off[i]; agree++; }
+    }
+    if(agree>=PPM_MIN_AGREE) {
+      ok=TRUE;
+      residual=sum/(double)agree-PPM_MEAS_OFFSET;
+    }
+  }
 
   double newppm=meas_ppm0;
-  if(ok && meas_base>0.0) {
+  if(ok) {
     newppm=meas_ppm0 + residual/meas_base*1.0e6;
-    if(newppm> 500.0) newppm= 500.0;
-    if(newppm<-500.0) newppm=-500.0;
+    if(newppm> PPM_LIMIT) newppm= PPM_LIMIT;
+    if(newppm<-PPM_LIMIT) newppm=-PPM_LIMIT;
     snprintf(status,sizeof(status),
              "Done: offset %+.1f Hz   ppm %+.3f \342\206\222 %+.3f",
              residual, meas_ppm0, newppm);
+  } else if(valid_frames<PPM_MIN_AGREE) {
+    snprintf(status,sizeof(status),
+             "No carrier detected (%d/%d frames) \342\200\224 ppm unchanged",
+             valid_frames,PPM_FRAMES);
   } else {
-    snprintf(status,sizeof(status),"No carrier detected (check station/band/signal)");
+    snprintf(status,sizeof(status),
+             "Carrier unstable (%d/%d frames agree, spread %.1f Hz) \342\200\224 ppm unchanged",
+             agree,PPM_FRAMES,spread);
   }
+  log_info("ppm_cal: %s\n",status);
   result_offset=residual;
   result_ppm=newppm;
   result_ok=ok;
@@ -283,20 +364,37 @@ void ppm_cal_forget_receiver(RECEIVER *rx) {
 gboolean ppm_cal_measure_start(RADIO *r) {
   if(g_atomic_int_get(&ppm_measuring)) return FALSE;
   RECEIVER *rx=r->active_receiver;
-  if(rx==NULL) return FALSE;
+  if(rx==NULL || rx->sample_rate<=0) return FALSE;
   const PPM_STATION *st=ppm_station(r->ppm_ref_station);
   if(st==NULL) return FALSE;
+  double base=(double)(st->freq - rx->lo_a);
+  if(!(base>0.0)) return FALSE;        // a converter LO above the station
 
   g_mutex_lock(&ppm_mtx);
   meas_rx=rx;
-  meas_base=(double)(st->freq - rx->lo_a);
+  meas_base=base;
   meas_ppm0=r->ppm_correction_value;
-  meas_fs=rx->sample_rate;
-  acc_n=0; frames_done=0; valid_frames=0; settle_left=PPM_SETTLE; offset_sum=0.0;
+  meas_dec=rx->sample_rate/PPM_DEC_RATE;
+  if(meas_dec<1) meas_dec=1;
+  meas_fs=(double)rx->sample_rate/(double)meas_dec;
+  meas_gain=PPM_CIC_SCALE;
+  for(int s=0;s<PPM_CIC_ORDER;s++) meas_gain*=(double)meas_dec;
+  // Where a ppm value inside ±PPM_LIMIT can put the carrier:
+  // residual = (p_new − p0)·B/1e6, about the parking offset.
+  win_lo=PPM_MEAS_OFFSET+(-PPM_LIMIT-meas_ppm0)*base/1.0e6;
+  win_hi=PPM_MEAS_OFFSET+( PPM_LIMIT-meas_ppm0)*base/1.0e6;
+  if(win_lo<-0.45*meas_fs) win_lo=-0.45*meas_fs;
+  if(win_hi> 0.45*meas_fs) win_hi= 0.45*meas_fs;
+  memset(cic_int_i,0,sizeof(cic_int_i));   memset(cic_int_q,0,sizeof(cic_int_q));
+  memset(cic_comb_i,0,sizeof(cic_comb_i)); memset(cic_comb_q,0,sizeof(cic_comb_q));
+  cic_phase=0;
+  acc_n=0; frames_done=0; valid_frames=0; settle_left=PPM_SETTLE;
   have_result=FALSE; result_ok=FALSE; result_offset=0.0; result_ppm=meas_ppm0;
   g_strlcpy(meas_label,st->name,sizeof(meas_label));
   snprintf(status,sizeof(status),"Measuring %s\342\200\246",st->name);
   g_mutex_unlock(&ppm_mtx);
+  log_info("ppm_cal: %s, span %d Hz / %d -> %.0f Hz, search %+.0f..%+.0f Hz\n",
+           st->name,rx->sample_rate,meas_dec,meas_fs,win_lo,win_hi);
 
   // Remember where the operator was so we can put the radio back afterwards.
   saved_rx=rx;
@@ -329,6 +427,22 @@ void ppm_cal_measure_poll(gboolean *done, char *s, int sz,
   g_mutex_unlock(&ppm_mtx);
 }
 
+static inline uint64_t cic_in(double x) {
+  if(x> PPM_CIC_CLAMP) x= PPM_CIC_CLAMP;
+  if(x<-PPM_CIC_CLAMP) x=-PPM_CIC_CLAMP;
+  if(x!=x) x=0.0;                       // NaN
+  return (uint64_t)(int64_t)llrint(x*PPM_CIC_SCALE);
+}
+
+static inline double cic_out(uint64_t *comb, uint64_t y) {
+  for(int s=0;s<PPM_CIC_ORDER;s++) {
+    uint64_t t=y;
+    y-=comb[s];
+    comb[s]=t;
+  }
+  return (double)(int64_t)y/meas_gain;
+}
+
 void ppm_cal_iq_feed(RECEIVER *rx, const double *iq, int n_frames) {
   if(!g_atomic_int_get(&ppm_measuring)) return;   // cheap fast-path
   g_mutex_lock(&ppm_mtx);
@@ -338,28 +452,32 @@ void ppm_cal_iq_feed(RECEIVER *rx, const double *iq, int n_frames) {
   }
   for(int k=0;k<n_frames;k++) {
     // (Q, I) — the receiver buffer's order, see the sign note above.
-    fre[acc_n]=iq[2*k+1];
-    fim[acc_n]=iq[2*k];
+    uint64_t vi=cic_in(iq[2*k+1]);
+    uint64_t vq=cic_in(iq[2*k]);
+    for(int s=0;s<PPM_CIC_ORDER;s++) {
+      cic_int_i[s]+=vi; vi=cic_int_i[s];
+      cic_int_q[s]+=vq; vq=cic_int_q[s];
+    }
+    if(++cic_phase<meas_dec) continue;
+    cic_phase=0;
+    fre[acc_n]=cic_out(cic_comb_i,vi);
+    fim[acc_n]=cic_out(cic_comb_q,vq);
     acc_n++;
     if(acc_n>=PPM_FFT_N) {
+      acc_n=0;
       if(settle_left>0) {
         settle_left--;
-      } else {
-        double off;
-        if(analyze_frame(fre,fim,meas_fs,&off)) {
-          offset_sum+=off;
-          valid_frames++;
-        }
-        frames_done++;
-        snprintf(status,sizeof(status),"Measuring %s  %d/%d",
-                 meas_label,frames_done,PPM_FRAMES);
-        if(frames_done>=PPM_FRAMES) {
-          finalize();   // overwrites status with the result line
-          acc_n=0;
-          break;
-        }
+        continue;
       }
-      acc_n=0;
+      double off;
+      if(analyze_frame(fre,fim,meas_fs,&off)) frame_off[valid_frames++]=off;
+      frames_done++;
+      snprintf(status,sizeof(status),"Measuring %s  %d/%d",
+               meas_label,frames_done,PPM_FRAMES);
+      if(frames_done>=PPM_FRAMES) {
+        finalize();   // overwrites status with the result line
+        break;
+      }
     }
   }
   g_mutex_unlock(&ppm_mtx);
