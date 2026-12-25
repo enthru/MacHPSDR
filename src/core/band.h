@@ -35,6 +35,7 @@ enum {
    band17,
    band15,
    band12,
+   bandCB,
    band10,
    band6,
    bandGen,

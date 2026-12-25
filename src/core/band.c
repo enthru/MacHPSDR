@@ -39,6 +39,7 @@
 #include "alex.h"
 #include "property.h"
 #include "qo100.h"
+#include "log.h"
 
 
 int band=band20;
@@ -118,6 +119,14 @@ BANDSTACK_ENTRY bandstack_entries12[] =
     {{24895000LL,CWU,F6,200,2800,200,2800},
      {24900000LL,USB,F5,200,2800,200,2800},
      {24910000LL,USB,F5,200,2800,200,2800}};
+
+/* 27 MHz Citizens Band: the CEPT 40-channel plan (26.965-27.405 MHz), the
+   one the European/Russian "C" grid also uses. Channel 9 AM (emergency),
+   channel 19 FM (road), channel 38 LSB (where SSB lives by convention). */
+BANDSTACK_ENTRY bandstack_entriesCB[] =
+    {{27065000LL,AM,F3,-6000,6000,-6000,6000},
+     {27185000LL,FMN,F1,200,2800,200,2800},
+     {27385000LL,LSB,F5,-2800,-200,-2800,-200}};
 
 BANDSTACK_ENTRY bandstack_entries10[] =
     {{28010000LL,CWU,F6,200,2800,200,2800},
@@ -205,6 +214,7 @@ BANDSTACK bandstack20={4,1,bandstack_entries20};
 BANDSTACK bandstack17={3,1,bandstack_entries17};
 BANDSTACK bandstack15={3,1,bandstack_entries15};
 BANDSTACK bandstack12={3,1,bandstack_entries12};
+BANDSTACK bandstackCB={3,0,bandstack_entriesCB};
 BANDSTACK bandstack10={3,1,bandstack_entries10};
 BANDSTACK bandstack6={3,1,bandstack_entries6};
 #ifdef SOAPYSDR
@@ -282,6 +292,7 @@ BAND bands[BANDS+XVTRS] =
      {"17",&bandstack17,0,0,0,0,0,ALEX_ATTENUATION_0dB,53.0,18068000LL,18168000LL,0LL,0LL,0,-140,-60,20,-145,-65,1},
      {"15",&bandstack15,0,0,0,0,0,ALEX_ATTENUATION_0dB,53.0,21000000LL,21450000LL,0LL,0LL,0,-140,-60,20,-145,-65,1},
      {"12",&bandstack12,0,0,0,0,0,ALEX_ATTENUATION_0dB,53.0,24890000LL,24990000LL,0LL,0LL,0,-140,-60,20,-145,-65,1},
+     {"CB",&bandstackCB,0,0,0,0,0,ALEX_ATTENUATION_0dB,53.0,26965000LL,27405000LL,0LL,0LL,0,-140,-60,20,-145,-65,1},
      {"10",&bandstack10,0,0,0,0,0,ALEX_ATTENUATION_0dB,53.0,28000000LL,29700000LL,0LL,0LL,0,-140,-60,20,-145,-65,1},
      {"6",&bandstack6,0,0,0,0,0,ALEX_ATTENUATION_0dB,53.0,50000000LL,54000000LL,0LL,0LL,0,-140,-60,20,-145,-65,1},
      {"GEN",&bandstackGEN,0,0,0,0,0,ALEX_ATTENUATION_0dB,53.0,0LL,0LL,0LL,0LL,1,-140,-60,20,-145,-65,1},
@@ -329,7 +340,7 @@ BAND bands[BANDS+XVTRS] =
    QO-100 TX among them) is its own name and comes back unchanged. */
 static const char *const band_display_names[BANDS] =
     {"2200 m","630 m","160 m","80 m","60 m","40 m","30 m","20 m","17 m",
-     "15 m","12 m","10 m","6 m","GEN","WWV",
+     "15 m","12 m","CB","10 m","6 m","GEN","WWV",
 #ifdef SOAPYSDR
      "4 m","2 m","1.25 m","70 cm","33 cm","23 cm","13 cm","9 cm","AIR",
 #endif
@@ -566,7 +577,9 @@ void change_filters(void) {
     band = band_get_band(band12);
     band->OCrx=band->OCtx = 96;
     band = band_get_band(band10);
-    band->OCrx = band->OCtx = 96;  
+    band->OCrx = band->OCtx = 96;
+    band = band_get_band(bandCB);
+    band->OCrx = band->OCtx = 96;
   }
   else if (radio->filter_board == HL2_MRF101) {
     BAND *band;
@@ -589,7 +602,9 @@ void change_filters(void) {
     band = band_get_band(band12);
     band->OCrx=band->OCtx = 65;
     band = band_get_band(band10);
-    band->OCrx = band->OCtx = 65;       
+    band->OCrx = band->OCtx = 65;
+    band = band_get_band(bandCB);
+    band->OCrx = band->OCtx = 65;
   }
   else if (radio->filter_board == NONE) {
     for(int i = 0; i < BANDS; i++) {
@@ -599,6 +614,36 @@ void change_filters(void) {
   }
 }
 
+/* Every band setting is persisted under its ROW NUMBER (band.<n>.*, "band",
+   receiver[<ch>].band_a/_b), and the transverter slots are numbered after the
+   built-in rows.  So inserting the CB row in front of 10 m moved every row from
+   10 m down -- the transverter slots and QO-100 among them -- one place on, and
+   a file written before it would hand 10 m's stacks to CB, 6 m's to 10 m, and
+   each transverter's LO to its neighbour.
+   A file is recognised as the old layout by what it says sits in the CB row:
+   the built-in titles are written out, and before CB that row was "10".  That
+   is a property of the file itself, so it holds in both directions -- a file an
+   older build has saved over again reads as old again (a layout flag would be a
+   key the older build carries back untouched, still claiming the new layout). */
+#define BAND_LAYOUT_PRE_CB_FIRST bandCB   // old row numbers from here on are +1
+static gboolean band_props_pre_cb=FALSE;
+
+static int band_props_row(int b) {      // the row a band was stored under
+  if(!band_props_pre_cb) return b;
+  if(b==bandCB) return -1;               // nothing stored: CB keeps its defaults
+  return b>bandCB ? b-1 : b;
+}
+
+static void band_props_migrate_index(const char *key) {
+  char *value=getProperty((char *)key);
+  if(value==NULL) return;
+  int n=atoi(value);
+  if(n<BAND_LAYOUT_PRE_CB_FIRST) return;
+  char buf[16];
+  snprintf(buf,sizeof(buf),"%d",n+1);
+  setProperty((char *)key,buf);
+}
+
 void bandRestoreState(void) {
     char* value;
     int b;
@@ -606,18 +651,37 @@ void bandRestoreState(void) {
     char name[128];
     BANDSTACK_ENTRY* entry;
 
+    sprintf(name,"band.%d.title",bandCB);
+    value=getProperty(name);
+    band_props_pre_cb=(value!=NULL && strcmp(value,"10")==0);
+    if(band_props_pre_cb) {
+      log_info("bandRestoreState: settings predate the CB band; renumbering rows from 10 m on\n");
+      // The row numbers stored OUTSIDE band.<n>.* are rewritten in the store
+      // itself, so a receiver slot that is closed this session (whose keys are
+      // only carried forward by retainProperties) is renumbered too.
+      band_props_migrate_index("band");
+      for(int ch=0;ch<64;ch++) {
+        sprintf(name,"receiver[%d].band_a",ch);
+        band_props_migrate_index(name);
+        sprintf(name,"receiver[%d].band_b",ch);
+        band_props_migrate_index(name);
+      }
+    }
+
     for(b=0;b<BANDS+XVTRS;b++) {
+        const int row=band_props_row(b);
+        if(row<0) continue;
         // The props file is a supported input for older versions and for hand
         // editing, so nothing read out of it may be trusted with a length or a
         // count: title is char[16] (a 250-byte line overran the BAND struct),
         // and `entries` indexes a COMPILE-TIME array (bandstack_entries160[3]
         // and friends) whose only bound is the count that is already there.
-        sprintf(name,"band.%d.title",b);
+        sprintf(name,"band.%d.title",row);
         value=getProperty(name);
         if(value) g_strlcpy(bands[b].title,value,sizeof(bands[b].title));
 
         int capacity=bands[b].bandstack->entries;
-        sprintf(name,"band.%d.entries",b);
+        sprintf(name,"band.%d.entries",row);
         value=getProperty(name);
         if(value) {
           int n=atoi(value);
@@ -626,7 +690,7 @@ void bandRestoreState(void) {
           bands[b].bandstack->entries=n;
         }
 
-        sprintf(name,"band.%d.current",b);
+        sprintf(name,"band.%d.current",row);
         value=getProperty(name);
         if(value) {
           int n=atoi(value);
@@ -634,26 +698,26 @@ void bandRestoreState(void) {
           bands[b].bandstack->current_entry=n;
         }
 
-        sprintf(name,"band.%d.preamp",b);
+        sprintf(name,"band.%d.preamp",row);
         value=getProperty(name);
         if(value) bands[b].preamp=atoi(value);
 
-        sprintf(name,"band.%d.alexRxAntenna",b);
+        sprintf(name,"band.%d.alexRxAntenna",row);
         value=getProperty(name);
         if(value) bands[b].alexRxAntenna=atoi(value);
 
-        sprintf(name,"band.%d.alexTxAntenna",b);
+        sprintf(name,"band.%d.alexTxAntenna",row);
         value=getProperty(name);
         if(value) bands[b].alexTxAntenna=atoi(value);
 
 // fix bug so props file does not have to be deleted
         if(bands[b].alexTxAntenna>2) bands[b].alexTxAntenna=0;
 
-        sprintf(name,"band.%d.alexAttenuation",b);
+        sprintf(name,"band.%d.alexAttenuation",row);
         value=getProperty(name);
         if(value) bands[b].alexAttenuation=atoi(value);
 
-        sprintf(name,"band.%d.pa_calibration",b);
+        sprintf(name,"band.%d.pa_calibration",row);
         value=getProperty(name);
         if(value) {
           bands[b].pa_calibration=propToDouble(value);
@@ -662,43 +726,43 @@ void bandRestoreState(void) {
           }
         }
 
-        sprintf(name,"band.%d.OCrx",b);
+        sprintf(name,"band.%d.OCrx",row);
         value=getProperty(name);
         if(value) bands[b].OCrx=atoi(value);
 
-        sprintf(name,"band.%d.OCtx",b);
+        sprintf(name,"band.%d.OCtx",row);
         value=getProperty(name);
         if(value) bands[b].OCtx=atoi(value);
 
-        sprintf(name,"band.%d.frequencyMin",b);
+        sprintf(name,"band.%d.frequencyMin",row);
         value=getProperty(name);
         if(value) bands[b].frequencyMin=atoll(value);
 
-        sprintf(name,"band.%d.frequencyMax",b);
+        sprintf(name,"band.%d.frequencyMax",row);
         value=getProperty(name);
         if(value) bands[b].frequencyMax=atoll(value);
 
-        sprintf(name,"band.%d.frequencyLO",b);
+        sprintf(name,"band.%d.frequencyLO",row);
         value=getProperty(name);
         if(value) bands[b].frequencyLO=atoll(value);
 
-        sprintf(name,"band.%d.errorLO",b);
+        sprintf(name,"band.%d.errorLO",row);
         value=getProperty(name);
         if(value) bands[b].errorLO=atoll(value);
 
-        sprintf(name,"band.%d.disablePA",b);
+        sprintf(name,"band.%d.disablePA",row);
         value=getProperty(name);
         if(value) bands[b].disablePA=atoi(value);
         
-        sprintf(name,"band.%d.waterfall_low",b);
+        sprintf(name,"band.%d.waterfall_low",row);
         value=getProperty(name);
         if(value) bands[b].waterfall_low=atoi(value);
                 
-        sprintf(name,"band.%d.waterfall_high",b);
+        sprintf(name,"band.%d.waterfall_high",row);
         value=getProperty(name);
         if(value) bands[b].waterfall_high=atoi(value);   
         
-        sprintf(name,"band.%d.waterfall_automatic",b);
+        sprintf(name,"band.%d.waterfall_automatic",row);
         value=getProperty(name);
         if(value) bands[b].waterfall_automatic=atoi(value);          
         
@@ -706,31 +770,31 @@ void bandRestoreState(void) {
           entry=bands[b].bandstack->entry;
           entry+=stack;
 
-          sprintf(name,"band.%d.stack.%d.a",b,stack);
+          sprintf(name,"band.%d.stack.%d.a",row,stack);
           value=getProperty(name);
           if(value) entry->frequency=atoll(value);
 
-          sprintf(name,"band.%d.stack.%d.mode",b,stack);
+          sprintf(name,"band.%d.stack.%d.mode",row,stack);
           value=getProperty(name);
           if(value) entry->mode=atoi(value);
 
-          sprintf(name,"band.%d.stack.%d.filter",b,stack);
+          sprintf(name,"band.%d.stack.%d.filter",row,stack);
           value=getProperty(name);
           if(value) entry->filter=atoi(value);
 
-          sprintf(name,"band.%d.stack.%d.var1Low",b,stack);
+          sprintf(name,"band.%d.stack.%d.var1Low",row,stack);
           value=getProperty(name);
           if(value) entry->var1Low=atoi(value);
 
-          sprintf(name,"band.%d.stack.%d.var1High",b,stack);
+          sprintf(name,"band.%d.stack.%d.var1High",row,stack);
           value=getProperty(name);
           if(value) entry->var1High=atoi(value);
 
-          sprintf(name,"band.%d.stack.%d.var2Low",b,stack);
+          sprintf(name,"band.%d.stack.%d.var2Low",row,stack);
           value=getProperty(name);
           if(value) entry->var2Low=atoi(value);
 
-          sprintf(name,"band.%d.stack.%d.var2High",b,stack);
+          sprintf(name,"band.%d.stack.%d.var2High",row,stack);
           value=getProperty(name);
           if(value) entry->var2High=atoi(value);
 
